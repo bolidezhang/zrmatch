@@ -1,0 +1,19 @@
+# 构建产物
+/build/
+/out/
+/dist/
+*.obj
+*.o
+*.exe
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.log
+
+# 编辑器 / 系统
+.vs/
+.idea/
+*.user
+Thumbs.db
+.DS_Store

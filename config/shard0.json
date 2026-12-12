@@ -1,0 +1,61 @@
+{
+  "shard_id": 0,
+  "symbols": [
+    {
+      "id": 0,
+      "base_price": 10000,
+      "tick_size": 1,
+      "num_ticks": 2048,
+      "epoch": 0
+    },
+    {
+      "id": 1,
+      "base_price": 10000,
+      "tick_size": 1,
+      "num_ticks": 2048,
+      "epoch": 0
+    },
+    {
+      "id": 2,
+      "base_price": 10000,
+      "tick_size": 1,
+      "num_ticks": 2048,
+      "epoch": 0
+    },
+    {
+      "id": 3,
+      "base_price": 10000,
+      "tick_size": 1,
+      "num_ticks": 2048,
+      "epoch": 0
+    },
+    {
+      "id": 4,
+      "base_price": 10000,
+      "tick_size": 5,
+      "num_ticks": 1024,
+      "epoch": 0
+    },
+    {
+      "id": 5,
+      "base_price": 10000,
+      "tick_size": 5,
+      "num_ticks": 1024,
+      "epoch": 0
+    },
+    {
+      "id": 6,
+      "base_price": 50000,
+      "tick_size": 1,
+      "num_ticks": 4096,
+      "epoch": 0
+    },
+    {
+      "id": 7,
+      "base_price": 50000,
+      "tick_size": 1,
+      "num_ticks": 4096,
+      "epoch": 0
+    }
+  ]
+}

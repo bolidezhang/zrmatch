@@ -1,0 +1,195 @@
+#pragma once
+
+// 单产品撮合核心。状态只有簿、订单池、订单号索引三个引用；热路径零分配、零锁、
+// 零系统调用、全程 noexcept。不读时钟：时间戳由生产端打点并透传到事件。
+//
+// 撮合原则：
+//   价格优先 —— 总是先吃最优价档（买方取最低卖价，卖方取最高买价）。
+//   时间优先 —— 同价档内按 FIFO，头部为最早订单。
+//   成交价   —— 取 maker 挂单价。
+//
+// 订单类型：
+//   Limit           按限价撮合，余量挂簿。
+//   Market          吃对手盘直到成交或对手盘空，余量撤销；零成交则拒单。
+//   MarketProtected 只在保护价内撮合，余量以保护价挂簿。
+
+#include <cstdint>
+
+#include "zrm/book.hpp"
+#include "zrm/messages.hpp"
+#include "zrm/order_index.hpp"
+#include "zrm/order_pool.hpp"
+#include "zrm/sink.hpp"
+#include "zrm/types.hpp"
+
+namespace zrm {
+
+template <class Ladder, class Pool, class Index>
+class Matcher {
+public:
+    // 冷路径：绑定共享的池与索引，以及本产品的簿。
+    void init(SymbolBook<Ladder>* book, Pool* pool, Index* index) noexcept {
+        book_  = book;
+        pool_  = pool;
+        index_ = index;
+    }
+
+    // 处理一条命令，事件经 sink 写出。
+    template <ReportSink Sink>
+    void on_command(const OrderRequest& c, Sink& sink) noexcept {
+        if (c.op == static_cast<std::uint8_t>(RequestKind::NewOrder)) {
+            handle_new(c, sink);
+            return;
+        }
+        if (c.op == static_cast<std::uint8_t>(RequestKind::CancelOrder)) {
+            handle_cancel(c, sink);
+            return;
+        }
+        sink.reject(c, kReasonBadCmd);
+    }
+
+private:
+    template <ReportSink Sink>
+    void handle_new(const OrderRequest& c, Sink& sink) noexcept {
+        if (!validate(c, sink)) {
+            return;
+        }
+
+        const Side taker = static_cast<Side>(c.side);
+        const bool unlimited = (c.type == static_cast<std::uint8_t>(OrderType::Market));
+        Ladder& opp = book_->ladder(opposite(taker));
+        qty_t remaining = c.qty;
+
+        while (remaining > 0 && !opp.empty()) {
+            const std::int32_t bi = opp.best_index();
+            const price_t maker_px = opp.price_at(bi);
+            if (!unlimited && !crosses(taker, maker_px, c.price)) {
+                break;
+            }
+            Level& lv = opp.level(bi);
+            while (remaining > 0 && lv.head != kNoSlot) {
+                const slot_t hs = lv.head;
+                OrderNode& m = pool_->at(hs);
+                const qty_t fill = (m.qty < remaining) ? m.qty : remaining;
+                sink.fill(c, m, maker_px, fill,
+                          make_trade_id(book_->symbol(), book_->epoch(),
+                                        book_->next_trade_seq()));
+                remaining -= fill;
+                if (fill == m.qty) {  // maker 全部成交，移出簿
+                    opp.unlink(bi, hs, *pool_);
+                    index_->erase(m.order_id);
+                    pool_->free(hs);
+                } else {  // maker 部分成交，留在档首
+                    opp.reduce_head(bi, hs, fill, *pool_);
+                }
+            }
+        }
+
+        if (remaining == 0) {
+            sink.accept(c, 0, OrderState::Filled);
+            return;
+        }
+
+        if (unlimited) {
+            // 市价单余量撤销：零成交则拒单，有成交则回报余量撤销。
+            if (remaining == c.qty) {
+                sink.reject(c, kReasonNoLiquidity);
+            } else {
+                sink.canceled(c, 0, remaining, kReasonMarketRemainder);
+            }
+            return;
+        }
+
+        // Limit / MarketProtected：余量以 c.price 挂簿。
+        const std::int32_t li = book_->ladder(taker).index_of(c.price);
+        if (li < 0) {
+            sink.reject(c, kReasonBadPrice);
+            return;
+        }
+        const slot_t s = pool_->alloc();
+        if (s == kNoSlot) {
+            sink.reject(c, kReasonBookFull);
+            return;
+        }
+        OrderNode& o = pool_->at(s);
+        o.order_id = c.order_id;
+        o.user_id  = c.user_id;
+        o.price    = c.price;
+        o.qty      = remaining;
+        o.symbol   = c.symbol;
+        o.type     = c.type;
+        book_->ladder(taker).append(li, s, remaining, *pool_);
+        if (!index_->insert(c.order_id, s)) {  // 索引容量 ≥ 2 × 池容量，正常不会失败
+            book_->ladder(taker).unlink(li, s, *pool_);
+            pool_->free(s);
+            sink.reject(c, kReasonBookFull);
+            return;
+        }
+
+        const OrderState st =
+            (remaining == c.qty) ? OrderState::New : OrderState::PartiallyFilled;
+        sink.accept(c, remaining, st);
+    }
+
+    template <ReportSink Sink>
+    void handle_cancel(const OrderRequest& c, Sink& sink) noexcept {
+        const slot_t s = index_->find(c.order_id);
+        if (s == kNoSlot) {
+            sink.cancel_rejected(c, kReasonUnknownOrder);
+            return;
+        }
+        const OrderNode& o = pool_->at(s);
+        if (o.symbol != c.symbol) {  // 订单不在该产品下
+            sink.cancel_rejected(c, kReasonUnknownOrder);
+            return;
+        }
+        const price_t px = o.price;
+        const qty_t remaining = o.qty;
+        book_->ladder(o.side()).unlink(static_cast<std::int32_t>(o.level_idx()), s, *pool_);
+        index_->erase(c.order_id);
+        pool_->free(s);
+        sink.canceled(c, px, remaining, kReasonNone);
+    }
+
+    template <ReportSink Sink>
+    bool validate(const OrderRequest& c, Sink& sink) noexcept {
+        if (c.order_id == 0) {
+            sink.reject(c, kReasonBadOrderId);
+            return false;
+        }
+        if (index_->find(c.order_id) != kNoSlot) {
+            sink.reject(c, kReasonDupOrderId);
+            return false;
+        }
+        if (c.side > static_cast<std::uint8_t>(Side::Sell)) {
+            sink.reject(c, kReasonBadSide);
+            return false;
+        }
+        if (c.type > static_cast<std::uint8_t>(OrderType::MarketProtected)) {
+            sink.reject(c, kReasonBadType);
+            return false;
+        }
+        if (c.qty <= 0) {
+            sink.reject(c, kReasonBadQty);
+            return false;
+        }
+        if (c.type != static_cast<std::uint8_t>(OrderType::Market)) {
+            if (c.price <= 0 || book_->ladder(Side::Buy).index_of(c.price) < 0) {
+                sink.reject(c, kReasonBadPrice);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 买方：maker 价 <= 上限；卖方：maker 价 >= 下限。
+    static bool crosses(Side taker, price_t maker_px, price_t limit) noexcept {
+        return taker == Side::Buy ? maker_px <= limit : maker_px >= limit;
+    }
+
+    SymbolBook<Ladder>* book_  = nullptr;
+    Pool*               pool_  = nullptr;
+    Index*              index_ = nullptr;
+};
+
+}  // namespace zrm

@@ -1,0 +1,90 @@
+cmake_minimum_required(VERSION 3.20)
+project(zrmatch LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+# ---- 依赖（zrqueue / zrlog / fmt 都是 header-only）----
+# 默认从仓库内的 third_party/ 取，无需外部检出即可构建。
+# 换环境或升级依赖时用 -DZRM_ZRQUEUE_INCLUDE_DIR=<path> 等覆盖。
+set(ZRM_THIRD_PARTY_DIR     "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+set(ZRM_ZRQUEUE_INCLUDE_DIR "${ZRM_THIRD_PARTY_DIR}"                CACHE PATH "zrqueue.h 所在目录")
+set(ZRM_ZRLOG_INCLUDE_DIR   "${ZRM_THIRD_PARTY_DIR}"                CACHE PATH "zrlog.h 所在目录")
+set(ZRM_FMT_INCLUDE_DIR     "${ZRM_THIRD_PARTY_DIR}/fmt/include"    CACHE PATH "fmt 头文件目录")
+
+foreach(dir ZRM_ZRQUEUE_INCLUDE_DIR ZRM_ZRLOG_INCLUDE_DIR ZRM_FMT_INCLUDE_DIR)
+  if(NOT EXISTS "${${dir}}")
+    message(FATAL_ERROR "${dir}=${${dir}} 不存在；请用 -D${dir}=<path> 指定")
+  endif()
+endforeach()
+
+# ---- 全局编译选项 ----
+add_library(zrm_flags INTERFACE)
+target_include_directories(zrm_flags INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# 第三方头按系统头处理：不产生本项目的告警。
+target_include_directories(zrm_flags SYSTEM INTERFACE
+  ${ZRM_ZRQUEUE_INCLUDE_DIR}
+  ${ZRM_ZRLOG_INCLUDE_DIR}
+  ${ZRM_FMT_INCLUDE_DIR})
+
+if(MSVC)
+  target_compile_options(zrm_flags INTERFACE
+    /std:c++20 /W4 /permissive- /Zc:__cplusplus /Zc:preprocessor /EHsc /utf-8 /external:W0)
+  # /DNDEBUG 必须显式给出：覆盖 CMAKE_CXX_FLAGS_RELEASE 会丢掉 CMake 的默认值。
+  # 缺了它 zrqueue 的 SpscRingBuffer 每次 alloc/push/commit 都会跨核读写断言状态。
+  target_compile_options(zrm_flags INTERFACE
+    $<$<CONFIG:Release>:/O2 /Ob2 /Oi /Ot /GL /DNDEBUG>
+    $<$<CONFIG:RelWithDebInfo>:/O2 /Ob2 /DNDEBUG>
+    $<$<CONFIG:Debug>:/Od /RTC1>)
+  target_link_options(zrm_flags INTERFACE
+    $<$<CONFIG:Release>:/LTCG /INCREMENTAL:NO>)
+else()
+  target_compile_options(zrm_flags INTERFACE -Wall -Wextra -Wpedantic)
+  target_compile_options(zrm_flags INTERFACE
+    $<$<CONFIG:Release>:-O3 -DNDEBUG -flto>
+    $<$<CONFIG:RelWithDebInfo>:-O2 -g -DNDEBUG>
+    $<$<CONFIG:Debug>:-O0 -g>)
+  target_link_options(zrm_flags INTERFACE $<$<CONFIG:Release>:-flto>)
+endif()
+
+find_package(Threads REQUIRED)
+
+# ---- 引擎库：配置解析、共享内存段、进程管理、三个角色 ----
+add_library(zrm_engine STATIC
+  src/json.cpp
+  src/config_loader.cpp
+  src/shm.cpp
+  src/segment.cpp
+  src/process.cpp
+  src/affinity.cpp
+  src/service.cpp)
+target_link_libraries(zrm_engine PUBLIC zrm_flags Threads::Threads)
+
+# ---- 撮合服务入口 ----
+add_executable(zrmatch apps/zrmatch/main.cpp)
+target_link_libraries(zrmatch PRIVATE zrm_engine)
+
+# ---- 测试 ----
+enable_testing()
+add_executable(zrm_tests
+  tests/test_main.cpp
+  tests/test_core.cpp
+  tests/test_matcher.cpp
+  tests/test_diff.cpp
+  tests/test_config.cpp
+  tests/test_segment.cpp)
+target_link_libraries(zrm_tests PRIVATE zrm_engine)
+add_test(NAME zrm_tests COMMAND zrm_tests)
+
+# ---- 内核微基准 ----
+add_executable(zrm_bench benchmarks/bench.cpp)
+target_link_libraries(zrm_bench PRIVATE zrm_engine)
+
+# ---- 跨进程基准：附着到运行中的 matcher，本进程当 gateway + publisher ----
+add_executable(zrm_xbench benchmarks/xproc_bench.cpp)
+target_link_libraries(zrm_xbench PRIVATE zrm_engine)

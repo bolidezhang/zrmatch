@@ -1,0 +1,20 @@
+{
+    "cmake.generator": "Visual Studio 18 2026",
+    "cmake.buildDirectory": "${workspaceFolder}/build",
+    "cmake.configureOnOpen": false,
+    "cmake.exportCompileCommandsFile": true,
+    "cmake.parallelJobs": 0,
+    "files.associations": {
+        "*.hpp": "cpp",
+        "*.h": "cpp"
+    },
+    "files.trimTrailingWhitespace": true,
+    "files.insertFinalNewline": true,
+    "C_Cpp.default.cppStandard": "c++20",
+    "C_Cpp.default.intelliSenseMode": "windows-msvc-x64",
+    "editor.formatOnSave": false,
+    "search.exclude": {
+        "**/third_party": true,
+        "**/build": true
+    }
+}

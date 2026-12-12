@@ -1,0 +1,214 @@
+# zrmatch
+
+面向 1000+ 金融产品的低延时撮合服务。
+
+- 语言与平台：C++20，Linux / Windows
+- 撮合原则：价格优先、时间优先
+- 订单类型：限价单、市价单、带保护价的市价单、撤单
+- 目标：匹配算法延时 < 1µs，吞吐 > 5,000,000 笔/秒
+- 依赖：[zrqueue](https://github.com/bolidezhang/zrqueue)（数据通路）、[zrlog](https://github.com/bolidezhang/zrlog)（诊断日志）
+
+## 当前状态
+
+已实现**最简内核**：单进程单线程单分片的撮合服务，`match_in` / `match_out` 是两个跨进程的共享内存 SPSC 环。
+
+```text
+zrmatch/
+├── include/zrm/      内核（头文件）：类型、消息、订单池、索引、价格梯、簿、撮合、分片、环、共享段
+├── src/              冷路径（.cpp）：JSON、配置、共享内存、进程管理、三个角色
+├── apps/zrmatch/     服务入口
+├── tests/            单元、语义、差分、配置、共享段与三进程端到端测试
+├── benchmarks/       内核微基准
+├── config/           示例配置
+└── docs/             设计文档（8 篇）
+```
+
+## 构建与运行
+
+```bash
+# Windows（VS 2026）
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+
+# Linux
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+依赖（zrqueue / zrlog / fmt）都是 header-only，已收进仓库的 [third_party/](third_party/)，
+**无需外部检出即可构建**。换环境或升级时用
+`-DZRM_ZRQUEUE_INCLUDE_DIR=<path> -DZRM_ZRLOG_INCLUDE_DIR=<path>` 覆盖；版本与更新方式见
+[third_party/README.md](third_party/README.md)。
+
+VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ctrl+Shift+P` →
+`Tasks: Run Task` 选测试 / 基准 / 演示，或 `F5` 选调试配置。
+
+三个角色是独立进程，经共享内存通信：
+
+```bash
+# 一键演示：拉起 matcher 与 publisher 子进程，本进程发命令
+./build/Release/zrmatch --config config/shard0.json demo --count 1000000
+
+# 或分三个终端
+./build/Release/zrmatch --config config/shard0.json matcher
+./build/Release/zrmatch --config config/shard0.json publisher --dump events.csv
+./build/Release/zrmatch --config config/shard0.json gateway --count 1000000
+
+# 清理残留的共享段（POSIX 上需要；Windows 上句柄全关后自动消失）
+./build/Release/zrmatch --config config/shard0.json clean
+
+# 内核微基准（纯撮合，不含环）
+./build/Release/zrm_bench 1000000 --products 1000 --ticks 2048 --reps 5
+
+# 环基准：命令经 match_in SPSC 环跨线程传递，producer/consumer 各绑一个核
+./build/Release/zrm_bench 1000000 --products 1000 --ticks 2048 --reps 5 \
+    --ring --cpu 12 --cpu2 14
+
+# 跨进程基准：先起 matcher，再用 xbench 附着上去（本进程当 gateway + publisher）
+./build/Release/zrmatch --config config/shard0.json matcher --cpu 12 &
+./build/Release/zrm_xbench --config config/shard0.json --count 2000000 \
+    --mode throughput --cpu 10 --cpu2 14
+./build/Release/zrm_xbench --config config/shard0.json --count 200000 \
+    --mode latency --id-base 5000000 --cpu 10
+```
+
+绑核（可选）：
+
+```bash
+# 列出逻辑核与 P/E 分类，并给出建议的撮合核
+./build/Release/zrmatch --cpus
+./build/Release/zrm_bench --cpus
+
+# 单角色绑核：--cpu 绑本线程，--realtime 提高线程优先级（Windows 无需管理员）
+./build/Release/zrmatch --config config/shard0.json matcher --cpu 12
+./build/Release/zrm_bench 1000000 --products 1000 --cpu 12 --realtime
+
+# 三进程演示：三个角色各绑一个核。gateway 与 matcher 不能同核
+# （两个自旋进程挤一个核会互相饿死，程序会拒绝启动）。
+./build/Release/zrmatch --config config/shard0.json demo --count 1000000 \
+    --matcher-cpu 12 --publisher-cpu 14 --gateway-cpu 10
+```
+
+不传 `--cpu` 时由 OS 调度，这是默认行为。
+
+配置文件只描述本分片的产品列表：
+
+```json
+{
+  "shard_id": 0,
+  "symbols": [
+    { "id": 0, "base_price": 10000, "tick_size": 1, "num_ticks": 2048 }
+  ]
+}
+```
+
+## 实测（Intel Core Ultra 5 125H，MSVC 19.51 `/O2 /GL /DNDEBUG`，未绑核）
+
+2026-12-12 测得。每个配置 3 轮取中位数；命令流预生成，`rdtsc` 逐条计时。
+
+| 指标 | 结果 | 目标 |
+|---|---|---|
+| 测试 | 61 个用例、2179 项检查全部通过 | — |
+| 三进程端到端（8 产品，100 万条） | 187 万事件，零丢弃 | — |
+
+**内核微基准**（100 万条命令，每产品 2048 档）：
+
+| 产品数 | 吞吐 | p50 | p99 | p99.9 | 判定 |
+|---|---|---|---|---|---|
+| 1 | 9.45 M 笔/秒 | 176 ns | 313 ns | 451 ns | 达标 |
+| 10 | 9.00 M 笔/秒 | 178 ns | 332 ns | 498 ns | 达标 |
+| 100 | 9.00 M 笔/秒 | 178 ns | 365 ns | 586 ns | 达标 |
+| 1000 | 7.53 M 笔/秒 | 186 ns | 463 ns | 782 ns | 达标 |
+
+**1000 产品四轮复测**：吞吐 7.02 / 7.33 / 7.45 / 7.53 M 笔/秒，p99.9 1201 / 839 / 912 / 782 ns。
+吞吐四轮全部达标；p99.9 有一轮 1201ns 超出，其余三轮达标。
+
+1000 产品的簿与索引工作集约 160MB，远超 L2/L3，每条命令要付 3 次 DRAM 缺失
+（簿头 → 档位 → 订单节点）。已达标，但余量不如产品数少时宽裕。
+
+> **未绑核，数字不可作承诺。** 同配置不同轮次间 p99.9 波动可达 50%
+> （1000 产品 782–1201ns），主要反映调度抖动与缺页。要拿到可承诺的数字
+> 必须绑核 + 隔离核，并用 `perf stat` 确认无缺页、无上下文切换。
+> 改进方向见 [docs/03 §7](docs/03-matching-kernel.md)（紧凑顶层表、批次预取、大页），
+> 这些是已设计但未实现的，可在需要更大余量时做。
+
+**绑核实测（1000 产品，各 2 轮，3 次取中位数）**：
+
+| 配置 | 吞吐 | 说明 |
+|---|---|---|
+| 不绑核 | 6.78 / 7.19 M | 线程在多个 P 核间迁移，摊薄中断与调度抖动 |
+| 绑 P 核 12 | 6.79 / 6.85 M | 与不绑核基本持平 |
+| 绑 P 核 12 + `--realtime` | 5.95 M | 高优先级反而变慢 |
+
+结论与常见预期相反：**这台机器上绑核没有收益，实时优先级还有负收益**。
+原因是单线程微基准本身不与其他线程争核，绑核带来的主要变化是把所有中断
+都固定到一个核上；实时优先级则让它抢占了本该处理中断的调度时机。
+绑核的价值在于**消除迁移抖动、让尾延时可复现**，而不是提升吞吐——
+要拿到可承诺的 p99.9，仍需绑核 + 隔离核（Linux `isolcpus`）+ 中断迁移。
+
+P 核与 E 核的吞吐差异是真实的：同一二进制、同一命令流，P 核（12 / 14）
+6.5–6.7 M，E 核（4）4.23 M。选错核会让吞吐掉三分之一。`--cpus` 会按
+`EfficiencyClass` 标出 P/E（Windows 语义：数值越大性能越高，P 核是最大的那一档）。
+
+**环基准（`--ring`，1000 产品，绑 P 核 12 / 14）**：
+
+| 指标 | 纯内核 | 经 match_in 环 | 增量 |
+|---|---|---|---|
+| 吞吐（饱和） | 5.81–6.88 M | 5.90–7.01 M | 约 0（两端并行） |
+| p50 单条 RTT | 193.6–249.7 ns | 409.7–419.7 ns | +170～220 ns |
+| p99.9 单条 RTT | 1027.6–1087.1 ns | 1316.4–1472.0 ns | +290～390 ns |
+
+单条 RTT 的 +170～220ns 就是一次跨核环传递（release 写 + acquire 读 + 缓存行迁移）。
+未绑核时 p99.9 高达 10µs，绑两个 P 核后降到约 1.4µs——尾延时全靠绑核。
+仍超 1µs 是因为没有隔离核。详见 [docs/06 §2.1.2](docs/06-validation-and-risks.md)。
+
+**跨进程基准（`zrm_xbench`，附着运行中的 matcher，8 产品，200 万条）**：
+
+| 指标 | 结果（2 轮预热 + 5 轮计时，中位数 [min, max]） |
+|---|---|
+| 吞吐（gateway→matcher→publisher，三核） | 12.05 M cmd/s [11.10, 12.24] |
+| 端到端 p50 | 450.7 ns [442.7, 460.7] |
+| 端到端 p99 | 720.5 ns [678.4, 797.3] |
+| 端到端 p99.9 | 21756.8 ns **[7690.3, 50032.7]** |
+
+吞吐高于纯内核单线程（同 workload 9.6–10.0 M），因为三核流水线并行，不是测错：
+同样命令流两边事件数几乎相同（4124432 vs 4124617）。完成判定用"终态回报数 == 命令数"，
+并同时用 TSC 与 `steady_clock` 两种口径交叉核对。
+
+> **p99.9 完全不可承诺**：p50/p99 波动 <4%，但 p99.9 在 7.7µs–50µs 之间跳（单轮见过 163µs）。
+> 延迟模式是单条往返、出口环不紧张，抖动只能来自 OS 调度打断——未隔离核的直接证据。
+> 另外，长时间压测会让 match_out 环成为瓶颈（`stalls` 累积到 250 万），
+> 此时吞吐反映的是整链路背压而非撮合能力；基准应在干净 matcher 上配合 `--warmup-reps` 跑。
+> **`--realtime` 对尾延迟无效**：两端都提为 TIME_CRITICAL 后 p50/p99/p99.9 无差异，
+> 百微秒级尖峰依旧——Windows 线程优先级管不了内核中断与 DPC。要压尾延迟只能隔离核。
+> 详见 [docs/06 §2.1.3](docs/06-validation-and-risks.md)。
+
+
+## 设计文档
+
+全部设计在 [docs/](docs/)，建议从 [docs/README.md](docs/README.md) 读起。
+
+| 文档 | 内容 |
+|---|---|
+| [01 需求与约束](docs/01-requirements.md) | 目标、口径定义、并行度上限、延时与吞吐预算 |
+| [02 方案总览与选型](docs/02-options.md) | 四个方案的架构、优缺点、对比表、推荐路径 |
+| [03 撮合内核设计](docs/03-matching-kernel.md) | 消息布局、订单簿、撮合循环、定位撮合对象、热路径微优化 |
+| [04 zrqueue 与 zrlog 的使用](docs/04-zrqueue-zrlog.md) | 选型、用法、背压、配置、崩溃兜底 |
+| [05 可靠性设计](docs/05-reliability.md) | 命令日志、快照、热备、确定性前提 |
+| [06 验证与风险](docs/06-validation-and-risks.md) | 基准方法、验收标准、已知风险 |
+| [07 zrqueue / zrlog 适用性评估](docs/07-dependency-assessment.md) | 两个依赖库的逐项评估、限制与使用边界 |
+
+## 关于文档中的数字
+
+- **实测**：来自 zrqueue / zrlog 自带基准，或在本机上跑出的结果，标注了来源。
+- **估算**：标注"估"，是按实测数据推算的量级，必须按 [06 验证与风险](docs/06-validation-and-risks.md) 实测确认后才能作为承诺。
+
+## 已知风险（摘要）
+
+- **VM 或超卖环境达不到 1µs**：zrqueue 实测 4 核 Ubuntu VM 上 p99.9 为 2.2–2.4µs。必须裸金属加隔离核。
+- **扫簿委托单条超 1µs**：需要保护价、最大扫档数或单笔数量上限来界定。
+- **zrlog 会静默丢日志且无计数**，Windows 崩溃兜底缺失：账务走事件环与命令日志。
+
+完整清单见 [docs/06-validation-and-risks.md](docs/06-validation-and-risks.md)。

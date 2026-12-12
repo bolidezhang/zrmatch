@@ -1,0 +1,114 @@
+{
+    "version": "2.0.0",
+    "options": {
+        "cwd": "${workspaceFolder}"
+    },
+    "tasks": [
+        {
+            // Generator 名是 Windows/VS 专用。Linux 上用：cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+            "label": "cmake: configure",
+            "type": "shell",
+            "command": "cmake",
+            "args": [
+                "-S", ".",
+                "-B", "build",
+                "-G", "Visual Studio 18 2026",
+                "-A", "x64"
+            ],
+            "problemMatcher": []
+        },
+        {
+            "label": "cmake: build (Release)",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--build", "build", "--config", "Release", "--parallel"],
+            "dependsOn": ["cmake: configure"],
+            "problemMatcher": ["$msCompile"],
+            "group": { "kind": "build", "isDefault": true }
+        },
+        {
+            "label": "cmake: build (Debug)",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--build", "build", "--config", "Debug", "--parallel"],
+            "dependsOn": ["cmake: configure"],
+            "problemMatcher": ["$msCompile"],
+            "group": "build"
+        },
+        {
+            "label": "cmake: test (Release)",
+            "type": "shell",
+            "command": "ctest",
+            "args": ["--test-dir", "build", "-C", "Release", "--output-on-failure"],
+            "dependsOn": ["cmake: build (Release)"],
+            "problemMatcher": [],
+            "group": { "kind": "test", "isDefault": true }
+        },
+        {
+            "label": "run: unit tests (Release)",
+            "type": "shell",
+            "command": "${workspaceFolder}/build/Release/zrm_tests.exe",
+            "dependsOn": ["cmake: build (Release)"],
+            "problemMatcher": []
+        },
+        {
+            "label": "run: bench 1000 products",
+            "type": "shell",
+            "command": "${workspaceFolder}/build/Release/zrm_bench.exe",
+            "args": ["1000000", "--products", "1000", "--ticks", "2048", "--reps", "5"],
+            "dependsOn": ["cmake: build (Release)"],
+            "problemMatcher": []
+        },
+        {
+            "label": "run: bench 1000 products (pinned P-core)",
+            "type": "shell",
+            "command": "${workspaceFolder}/build/Release/zrm_bench.exe",
+            "args": ["1000000", "--products", "1000", "--ticks", "2048", "--reps", "5", "--cpu", "12"],
+            "dependsOn": ["cmake: build (Release)"],
+            "problemMatcher": []
+        },
+        {
+            // 需先启动 matcher（用上面的 "run: matcher (pinned)" 任务，或另开终端）。
+            // xbench 附着到它的共享段，本进程同时当 gateway + publisher。
+            "label": "run: xbench throughput (attach to matcher)",
+            "type": "shell",
+            "command": "${workspaceFolder}/build/Release/zrm_xbench.exe",
+            "args": ["--config", "config/shard0.json", "--count", "2000000",
+                     "--mode", "throughput", "--cpu", "10", "--cpu2", "14"],
+            "dependsOn": ["cmake: build (Release)"],
+            "problemMatcher": []
+        },
+        {
+            "label": "run: xbench latency (attach to matcher)",
+            "type": "shell",
+            "command": "${workspaceFolder}/build/Release/zrm_xbench.exe",
+            "args": ["--config", "config/shard0.json", "--count", "200000",
+                     "--mode", "latency", "--cpu", "10"],
+            "dependsOn": ["cmake: build (Release)"],
+            "problemMatcher": []
+        },
+        {
+            "label": "run: list cpus",
+            "type": "shell",
+            "command": "${workspaceFolder}/build/Release/zrmatch.exe",
+            "args": ["--cpus"],
+            "dependsOn": ["cmake: build (Release)"],
+            "problemMatcher": []
+        },
+        {
+            "label": "run: demo (1M orders)",
+            "type": "shell",
+            "command": "${workspaceFolder}/build/Release/zrmatch.exe",
+            "args": ["--config", "config/shard0.json", "demo", "--count", "1000000"],
+            "dependsOn": ["cmake: build (Release)"],
+            "problemMatcher": []
+        },
+        {
+            "label": "run: clean segment",
+            "type": "shell",
+            "command": "${workspaceFolder}/build/Release/zrmatch.exe",
+            "args": ["--config", "config/shard0.json", "clean"],
+            "problemMatcher": []
+        }
+    ]
+}

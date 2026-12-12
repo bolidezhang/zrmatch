@@ -1,0 +1,288 @@
+// zrmatch：单进程单线程单分片的撮合服务。
+//
+//   zrmatch --config config/shard0.json matcher     撮合服务（创建共享段，循环撮合）
+//   zrmatch --config config/shard0.json gateway     演示生产端：向 match_in 写命令
+//   zrmatch --config config/shard0.json publisher   演示消费端：从 match_out 读事件
+//   zrmatch --config config/shard0.json demo        拉起 matcher + publisher，本进程发命令
+//   zrmatch --config config/shard0.json clean       清理残留的共享段
+//
+// 三个角色是独立进程，通过共享内存里的两个 SPSC 环（match_in / match_out）通信。
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+
+#if defined(_WIN32)
+    #define WIN32_LEAN_AND_MEAN
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
+#endif
+
+#include "zrlog.h"
+
+#include "zrm/affinity.hpp"
+#include "zrm/config.hpp"
+#include "zrm/process.hpp"
+#include "zrm/service.hpp"
+
+namespace {
+
+void usage() {
+    std::fputs(
+        "usage: zrmatch --config <path> [--instance <name>] <role> [options]\n"
+        "\n"
+        "roles:\n"
+        "  matcher      run the matching service (creates the shared segment)\n"
+        "  gateway      demo producer: write commands into match_in\n"
+        "  publisher    demo consumer: read events from match_out\n"
+        "  demo         spawn matcher + publisher, then send commands\n"
+        "  clean        remove a leftover shared segment\n"
+        "\n"
+        "common:\n"
+        "  --instance <name>          segment name suffix (default: default)\n"
+        "  --yield                    spin with yield instead of pause (oversubscribed / VM)\n"
+        "  --cpu <n>                  pin this thread to logical cpu n (default: unbound)\n"
+        "  --realtime                 raise thread priority (needs permission)\n"
+        "  --cpus                     list logical cpus and whether each is a P-core\n"
+        "\n"
+        "matcher:   --stats-interval-ms <n>  --batch <n>\n"
+        "gateway:   --count <n>  --seed <n>  --batch <n>  --ready-wait-ms <n>  --keep-running\n"
+        "publisher: --dump <file>  --batch <n>  --timeout-ms <n>\n"
+        "demo:      --count <n>  --seed <n>  --matcher-cpu <n>  --publisher-cpu <n>\n"
+        "           --gateway-cpu <n> (must differ from --matcher-cpu)\n",
+        stderr);
+}
+
+// 解析无符号整数；失败返回 false。
+bool parse_u64(const char* s, std::uint64_t& out) {
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s, &end, 10);
+    if (end == s || *end != '\0') {
+        return false;
+    }
+    out = static_cast<std::uint64_t>(v);
+    return true;
+}
+
+bool parse_u32(const char* s, std::uint32_t& out) {
+    std::uint64_t v = 0;
+    if (!parse_u64(s, v) || v > 0xFFFFFFFFull) {
+        return false;
+    }
+    out = static_cast<std::uint32_t>(v);
+    return true;
+}
+
+// 解析核号（非负整数）；失败返回 false。
+bool parse_cpu(const char* s, int& out) {
+    std::uint64_t v = 0;
+    if (!parse_u64(s, v) || v > 1024) {
+        return false;
+    }
+    out = static_cast<int>(v);
+    return true;
+}
+
+// 列出逻辑核与 P/E 分类，便于用户选 --cpu。
+void list_cpus() {
+    const std::vector<zrm::affinity::CpuInfo> cs = zrm::affinity::cpus();
+    std::printf("%-6s %s\n", "cpu", "kind");
+    for (const auto& c : cs) {
+        std::printf("%-6u %s\n", c.index, c.performance ? "P" : "E");
+    }
+    std::printf("\nsuggested --cpu for matcher: %d\n",
+                zrm::affinity::preferred_performance_core());
+}
+
+#if defined(_WIN32)
+// zrlog 在 Windows 上只注册 std::signal；硬件访问违例走 SEH，需要自己装过滤器。
+// 崩溃时让后台线程把已入队的日志抢救落盘，再转交原处理器。
+LONG WINAPI unhandled_filter(PEXCEPTION_POINTERS) {
+    zrlog::NanoLogger::instance().emergency_flush();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
+void init_logging(const std::string& role) {
+#if !defined(_WIN32)
+    zrlog::install_crash_handler();
+#else
+    SetUnhandledExceptionFilter(unhandled_filter);
+#endif
+    zrlog::Config lc;
+    lc.appender = zrlog::AppenderType::RotatingFile;
+    // 每个角色一个文件：三个进程同时写同一个滚动文件会互相抢轮转。
+    lc.filename           = "zrmatch_" + role + ".log";
+    lc.level              = zrlog::LogLevel::INFO;
+    lc.buffer_full_policy = zrlog::BufferFullPolicy::Discard;  // 前端永不阻塞
+    ZRLOG_INIT_CONF(lc);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    zrm::proc::set_self_path(argc > 0 ? argv[0] : nullptr);
+
+    std::string config_path;
+    std::string role;
+    zrm::MatcherOptions   mopt;
+    zrm::GatewayOptions   gopt;
+    zrm::PublisherOptions popt;
+    zrm::DemoOptions      dopt;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto value = [&](const char*& out) {
+            if (i + 1 >= argc) {
+                return false;
+            }
+            out = argv[++i];
+            return true;
+        };
+        const char* v = nullptr;
+
+        if (a == "--help" || a == "-h") {
+            usage();
+            return 0;
+        }
+        if (a == "--cpus") {
+            list_cpus();
+            return 0;
+        }
+        if (a == "--config") {
+            if (!value(v)) {
+                usage();
+                return 1;
+            }
+            config_path = v;
+        } else if (a == "--cpu") {
+            int cpu = -1;
+            if (!value(v) || !parse_cpu(v, cpu)) {
+                usage();
+                return 1;
+            }
+            mopt.cpu = gopt.cpu = popt.cpu = cpu;
+        } else if (a == "--realtime") {
+            mopt.realtime = true;
+            dopt.realtime = true;
+        } else if (a == "--matcher-cpu") {
+            int cpu = -1;
+            if (!value(v) || !parse_cpu(v, cpu)) {
+                usage();
+                return 1;
+            }
+            dopt.matcher_cpu = cpu;
+        } else if (a == "--publisher-cpu") {
+            int cpu = -1;
+            if (!value(v) || !parse_cpu(v, cpu)) {
+                usage();
+                return 1;
+            }
+            dopt.publisher_cpu = cpu;
+        } else if (a == "--gateway-cpu") {
+            int cpu = -1;
+            if (!value(v) || !parse_cpu(v, cpu)) {
+                usage();
+                return 1;
+            }
+            dopt.gateway_cpu = cpu;
+        } else if (a == "--instance") {
+            if (!value(v)) {
+                usage();
+                return 1;
+            }
+            mopt.instance = gopt.instance = popt.instance = dopt.instance = v;
+        } else if (a == "--yield") {
+            mopt.yield_spin = gopt.yield_spin = popt.yield_spin = true;
+        } else if (a == "--stats-interval-ms") {
+            if (!value(v) || !parse_u32(v, mopt.stats_interval_ms)) {
+                usage();
+                return 1;
+            }
+        } else if (a == "--count") {
+            if (!value(v) || !parse_u64(v, gopt.count)) {
+                usage();
+                return 1;
+            }
+            dopt.count = gopt.count;
+        } else if (a == "--seed") {
+            if (!value(v) || !parse_u64(v, gopt.seed)) {
+                usage();
+                return 1;
+            }
+            dopt.seed = gopt.seed;
+        } else if (a == "--ready-wait-ms") {
+            if (!value(v) || !parse_u32(v, gopt.ready_wait_ms)) {
+                usage();
+                return 1;
+            }
+        } else if (a == "--keep-running") {
+            gopt.keep_running = true;
+        } else if (a == "--dump") {
+            if (!value(v)) {
+                usage();
+                return 1;
+            }
+            popt.dump_file = v;
+            dopt.dump_file = v;  // demo 会把它转交给 publisher 子进程
+        } else if (a == "--timeout-ms") {
+            if (!value(v) || !parse_u32(v, popt.timeout_ms)) {
+                usage();
+                return 1;
+            }
+        } else if (a == "--batch") {
+            std::uint32_t b = 0;
+            if (!value(v) || !parse_u32(v, b)) {
+                usage();
+                return 1;
+            }
+            mopt.batch = gopt.batch = popt.batch = b;
+        } else if (!a.empty() && a[0] != '-' && role.empty()) {
+            role = a;
+        } else {
+            std::fprintf(stderr, "zrmatch: unknown argument: %s\n", a.c_str());
+            usage();
+            return 1;
+        }
+    }
+
+    if (role.empty() || config_path.empty()) {
+        usage();
+        return 1;
+    }
+    if (role != "matcher" && role != "gateway" && role != "publisher" && role != "demo" &&
+        role != "clean") {
+        std::fprintf(stderr, "zrmatch: unknown role: %s\n", role.c_str());
+        usage();
+        return 1;
+    }
+
+    zrm::ShardConfig cfg;
+    std::string err;
+    if (!zrm::load_config(config_path, cfg, err)) {
+        std::fprintf(stderr, "zrmatch: %s\n", err.c_str());
+        return 1;
+    }
+
+    init_logging(role);
+    dopt.config_path = config_path;
+
+    int rc = 1;
+    if (role == "matcher") {
+        rc = zrm::run_matcher(cfg, mopt);
+    } else if (role == "gateway") {
+        rc = zrm::run_gateway(cfg, gopt);
+    } else if (role == "publisher") {
+        rc = zrm::run_publisher(cfg, popt);
+    } else if (role == "demo") {
+        rc = zrm::run_demo(cfg, dopt);
+    } else {
+        rc = zrm::run_clean(cfg, mopt.instance);
+    }
+    ZRLOG_FINI();
+    return rc;
+}

@@ -1,0 +1,63 @@
+#pragma once
+
+// 三个角色的入口：matcher（撮合服务）、gateway（演示生产端）、publisher（演示消费端）。
+// 三者是独立进程，通过共享内存里的 match_in / match_out 两个 SPSC 环通信。
+// 返回值即进程退出码：0 成功；1 参数或配置错误；2 共享段错误；3 对端未就绪；4 超时。
+
+#include <cstdint>
+#include <string>
+
+#include "zrm/config.hpp"
+
+namespace zrm {
+
+struct MatcherOptions {
+    std::string   instance          = "default";
+    std::uint32_t stats_interval_ms = 1000;  // 统计输出间隔；0 关闭
+    std::uint32_t batch             = 64;    // 每次从 match_in 取的命令数上限
+    bool          yield_spin        = false; // true：空转时让出时间片（超卖 / VM）
+    int           cpu               = -1;    // 绑定的逻辑核；-1 由 OS 调度
+    bool          realtime          = false; // 设高优先级（需权限）
+};
+
+struct GatewayOptions {
+    std::string   instance      = "default";
+    std::uint64_t count         = 1000000;  // 发送的命令数
+    std::uint64_t seed          = 1;
+    std::uint32_t batch         = 64;
+    std::uint32_t ready_wait_ms = 5000;     // 等撮合进程就绪的超时
+    bool          keep_running  = false;    // true：发完后不请求撮合进程停机
+    bool          yield_spin    = false;
+    int           cpu           = -1;
+};
+
+struct PublisherOptions {
+    std::string   instance   = "default";
+    std::string   dump_file;                // 非空：把事件逐条写入该文件
+    std::uint32_t batch      = 64;
+    std::uint32_t timeout_ms = 30000;       // 整体超时（防撮合进程中途消失）
+    bool          yield_spin = false;
+    int           cpu        = -1;
+};
+
+struct DemoOptions {
+    std::string   config_path;            // 传给子进程的 --config
+    std::string   instance      = "default";
+    std::string   dump_file;              // 非空：转交给 publisher 子进程
+    std::uint64_t count         = 1000000;
+    std::uint64_t seed          = 1;
+    int           matcher_cpu   = -1;     // 转交给 matcher 子进程
+    int           publisher_cpu = -1;     // 转交给 publisher 子进程
+    int           gateway_cpu   = -1;     // 本进程（gateway）；不可与 matcher_cpu 相同
+    bool          realtime      = false;
+};
+
+int run_matcher(const ShardConfig& cfg, const MatcherOptions& opt);
+int run_gateway(const ShardConfig& cfg, const GatewayOptions& opt);
+int run_publisher(const ShardConfig& cfg, const PublisherOptions& opt);
+int run_clean(const ShardConfig& cfg, const std::string& instance);
+
+// 一键演示：拉起 matcher 与 publisher 两个子进程，本进程扮演 gateway 发完命令。
+int run_demo(const ShardConfig& cfg, const DemoOptions& opt);
+
+}  // namespace zrm
