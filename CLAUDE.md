@@ -23,9 +23,9 @@ docs/          8 篇设计文档
 # Windows（VS 2026）。cl 不在 PATH 上，CMake 能自己找到 VS。
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release
-./build/Release/zrm_tests.exe          # 61 个用例，约 10 秒
+./build/Release/zrm_tests.exe          # 62 个用例，约 10 秒
 
-# Linux（尚未在本机验证过）
+# Linux（已在 VirtualBox ubuntu2204 上验证；见「本机工具链」）
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 
@@ -126,7 +126,7 @@ gateway ──match_in──▶ matcher ──match_out──▶ publisher
 - MSVC 19.51（VS 18 Community）：`C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`
 - CMake 4.4.3：`D:\work\cmake-4.4.3-windows-x86_64\bin\cmake.exe`
 - `cl` / `g++` / `clang++` / `ninja` 不在 PATH 上
-- **没有 Linux 编译环境**：WSL 未安装，无 Docker，无 MinGW —— Linux 侧代码（`shm.cpp` / `process.cpp` 的 POSIX 分支）尚未编译验证过
+- Windows 本机无 Linux 编译环境（WSL 未安装，无 Docker，无 MinGW）。Linux 侧（`shm.cpp` / `process.cpp` 的 POSIX 分支）已在 VirtualBox 虚拟机 `ubuntu2204`（192.168.10.15，Ubuntu 22.04.5，4 vCPU，g++ 11.4.0 / CMake 4.4.0）上编译验证：5 个目标 0 error，62 用例 / 2189 检查全过，三进程链路（共享段 + SPSC 环）`stalls=0 dropped=0`。源码经 `git bundle` 同步，两侧同一 commit。
 - CPU：Intel Core Ultra 5 125H，14 核 18 线程，P+E 混合架构
 
 ## 实测
@@ -140,7 +140,7 @@ gateway ──match_in──▶ matcher ──match_out──▶ publisher
 | 100 | 9.00 M/s | 178 ns | 365 ns | 586 ns |
 | 1000 | 7.53 M/s | 186 ns | 463 ns | 782 ns |
 
-测试：61 个用例、2179 项检查全部通过。
+测试：62 个用例、2189 项检查全部通过（Windows 与 Linux VM 两侧一致）。
 
 1000 产品四轮复测：吞吐 7.02 / 7.33 / 7.45 / 7.53 M/s，p99.9 1201 / 839 / 912 / 782 ns。
 **吞吐四轮全部达标（>5M）；p99.9 有一轮 1201ns 超出 1µs。**
@@ -173,6 +173,30 @@ p50/p99/p99.9 无差异，百微秒尖峰依旧——Windows 线程优先级管�
 > 主要反映调度抖动与缺页。要拿到可承诺的尾延时必须绑核 + 隔离核。
 > 需要更大余量时做 `docs/03` §7 的紧凑顶层表、批次预取、大页。
 
+### Linux VM 实测（`ubuntu2204`，2026-12-12）
+
+环境：VirtualBox 虚拟机，Ubuntu 22.04.5，4 vCPU（Intel Ultra 5 125H 透传，每核 1 线程），
+g++ 11.4.0，Release `-O3 -flto -DNDEBUG`。matcher 绑核 1、gateway 绑核 2、publisher 绑核 3，
+`zrm_xbench` 5 轮（2 预热 + 3 计时），500 万条吞吐 / 10 万条延迟，8 产品。
+**这是 POSIX 分支（共享段 + 三进程链路）的首次运行验证**，`stalls=0 dropped=0`。
+
+`--realtime` 在 Linux 上是 `SCHED_FIFO` 优先级 99（`chrt` 确认），需要
+`/etc/security/limits.d` 里 `rtprio` 授权，否则非 root 直接报 `Operation not permitted`
+并以普通优先级继续。
+
+| 指标 | 绑核，无 realtime | 绑核 + `--realtime` | 变化 |
+|---|---|---|---|
+| 吞吐 | 3.16 M cmd/s | 4.17 M cmd/s [3.05, 4.54] | +32% |
+| p50 | 1224 ns | 785 ns [780, 1234] | −36% |
+| p90 | 1517 ns | 1519 ns | 持平 |
+| p99 | 2396 ns | 1823 ns [1785, 2413] | −24% |
+| p99.9 | 405527 ns | 80303 ns [51742, 393910] | −80% |
+
+**Linux 上 `--realtime` 对尾延迟显著有效**（p99.9 降 5 倍），与 Windows 裸机的结论相反——
+Windows 线程优先级管不了内核中断与 DPC，Linux `SCHED_FIFO` 在虚拟机里能减少被宿主机
+普通调度挤出的次数。但这仍是 4 vCPU 虚拟机，p99.9 区间宽达 51–394 µs，
+**只能用于功能验证，不可与 Windows 裸机数字横向比较**。
+
 基准方法：命令流预生成；`rdtsc` 逐条计时进直方图；多轮取中位数。**空闲和非饱和场景要单独测**，饱和压测会掩盖热路径里的系统调用。
 
 ## 数字的来源约定
@@ -182,7 +206,7 @@ p50/p99/p99.9 无差异，百微秒尖峰依旧——Windows 线程优先级管�
 ## 待办
 
 - 隔离核后重测 p99.9（绑核已实现且实测，但未隔离核；Windows 无原生隔离核）。
-- Linux 侧编译与验证（需要先搭环境）。
+- Linux 侧已编译验证（VirtualBox `ubuntu2204`，见上）；尚未在裸金属 Linux + 隔离核上测 p99.9。
 - 需要更大余量时：紧凑顶层表、批次预取、大页（`docs/03` §7）。
 - 两项业务规则未定：保护价市价单余量是挂簿还是撤销（当前实现为挂簿）；单笔最大扫档数 / 数量上限。
 - 尚未实现：命令日志、快照、热备（`docs/05`）、多分片（`docs/02`）。

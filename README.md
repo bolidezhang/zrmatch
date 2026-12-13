@@ -110,7 +110,7 @@ VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ct
 
 | 指标 | 结果 | 目标 |
 |---|---|---|
-| 测试 | 61 个用例、2179 项检查全部通过 | — |
+| 测试 | 62 个用例、2189 项检查全部通过 | — |
 | 三进程端到端（8 产品，100 万条） | 187 万事件，零丢弃 | — |
 
 **内核微基准**（100 万条命令，每产品 2048 档）：
@@ -164,7 +164,7 @@ P 核与 E 核的吞吐差异是真实的：同一二进制、同一命令流，
 未绑核时 p99.9 高达 10µs，绑两个 P 核后降到约 1.4µs——尾延时全靠绑核。
 仍超 1µs 是因为没有隔离核。详见 [docs/06 §2.1.2](docs/06-validation-and-risks.md)。
 
-**跨进程基准（`zrm_xbench`，附着运行中的 matcher，8 产品，200 万条）**：
+**跨进程基准（`zrm_xbench`，Windows 裸机，未绑核，附着运行中的 matcher，8 产品，200 万条）**：
 
 | 指标 | 结果（2 轮预热 + 5 轮计时，中位数 [min, max]） |
 |---|---|
@@ -184,6 +184,29 @@ P 核与 E 核的吞吐差异是真实的：同一二进制、同一命令流，
 > **`--realtime` 对尾延迟无效**：两端都提为 TIME_CRITICAL 后 p50/p99/p99.9 无差异，
 > 百微秒级尖峰依旧——Windows 线程优先级管不了内核中断与 DPC。要压尾延迟只能隔离核。
 > 详见 [docs/06 §2.1.3](docs/06-validation-and-risks.md)。
+
+### Linux 虚拟机（`ubuntu2204`，2026-12-12）
+
+**平台：Linux（VirtualBox 虚拟机）**，数字不可与上面的 Windows 裸机横向比较。
+
+VirtualBox 虚拟机：Ubuntu 22.04.5，4 vCPU（每核 1 线程），g++ 11.4.0，Release `-O3 -flto`。
+源码经 `git bundle` 同步、同一 commit 编译，**POSIX 分支（共享段 + 三进程链路）首次运行验证**，
+`stalls=0 dropped=0`。matcher 绑核 1、gateway 绑核 2、publisher 绑核 3，5 轮（2 预热 + 3 计时）。
+
+| 指标 | 绑核 | 绑核 + `--realtime` | 变化 |
+|---|---|---|---|
+| 吞吐 | 3.16 M cmd/s | 4.17 M cmd/s [3.05, 4.54] | +32% |
+| p50 | 1224 ns | 785 ns [780, 1234] | −36% |
+| p90 | 1517 ns | 1519 ns | 持平 |
+| p99 | 2396 ns | 1823 ns [1785, 2413] | −24% |
+| p99.9 | 405527 ns | 80303 ns [51742, 393910] | −80% |
+
+`--realtime` 在 Linux 上是 `SCHED_FIFO`（优先级 99，`chrt` 已确认），需在
+`/etc/security/limits.d` 放开 `rtprio`，否则非 root 报 `Operation not permitted`。
+
+> **与 Windows 结论相反**：Windows 裸机上 `--realtime` 对尾延迟无效（线程优先级管不了内核
+> 中断/DPC），而 Linux `SCHED_FIFO` 在虚拟机里能把 p99.9 降约 5 倍。但这仍是 4 vCPU
+> 虚拟机，p99.9 区间宽达 51–394 µs，**只用于功能验证，不可与 Windows 裸机数字横向比较**。
 
 
 ## 设计文档
