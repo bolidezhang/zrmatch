@@ -37,17 +37,28 @@ if(MSVC)
     /std:c++20 /W4 /permissive- /Zc:__cplusplus /Zc:preprocessor /EHsc /utf-8 /external:W0)
   # /DNDEBUG 必须显式给出：覆盖 CMAKE_CXX_FLAGS_RELEASE 会丢掉 CMake 的默认值。
   # 缺了它 zrqueue 的 SpscRingBuffer 每次 alloc/push/commit 都会跨核读写断言状态。
+  #
+  # 低延迟补充项：
+  #   /Gw  全局数据优化（配合 /GL，把只读数据分节，减少热路径上的重定位）
+  #   /Zc:inline  移除未被引用的函数/数据（配合 /GL，减小代码体、改善 i-cache）
+  #   /GS-  关闭栈缓冲区安全检查（省掉热路径函数返回时的 cookie 校验）。
+  #        这是安全与延迟的权衡：本服务是内部撮合、输入已在入口校验，故关闭。
   target_compile_options(zrm_flags INTERFACE
-    $<$<CONFIG:Release>:/O2 /Ob2 /Oi /Ot /GL /DNDEBUG>
-    $<$<CONFIG:RelWithDebInfo>:/O2 /Ob2 /DNDEBUG>
+    $<$<CONFIG:Release>:/O2 /Ob2 /Oi /Ot /GL /Gw /Zc:inline /GS- /DNDEBUG>
+    $<$<CONFIG:RelWithDebInfo>:/O2 /Ob2 /Gw /Zc:inline /DNDEBUG>
     $<$<CONFIG:Debug>:/Od /RTC1>)
   target_link_options(zrm_flags INTERFACE
     $<$<CONFIG:Release>:/LTCG /INCREMENTAL:NO>)
 else()
   target_compile_options(zrm_flags INTERFACE -Wall -Wextra -Wpedantic)
+  # -fno-plt：跨动态库调用走 GOT 直接间接调用，省一次 PLT 跳转（热路径 syscall 周边）。
+  # -mtune=native：按本机微架构调度指令，但**不改变指令集**（不同于 -march=native），
+  #   二进制仍可在其他 x86-64 上运行，不破坏可移植性。
+  # 不默认加 -march=native：会让产物只能在本机跑，与"共享段两侧同一工具链"的部署要求冲突；
+  #   需要极限性能时手动 -DCMAKE_CXX_FLAGS_RELEASE="-march=native" 覆盖。
   target_compile_options(zrm_flags INTERFACE
-    $<$<CONFIG:Release>:-O3 -DNDEBUG -flto>
-    $<$<CONFIG:RelWithDebInfo>:-O2 -g -DNDEBUG>
+    $<$<CONFIG:Release>:-O3 -DNDEBUG -flto -fno-plt -mtune=native>
+    $<$<CONFIG:RelWithDebInfo>:-O2 -g -DNDEBUG -fno-plt>
     $<$<CONFIG:Debug>:-O0 -g>)
   target_link_options(zrm_flags INTERFACE $<$<CONFIG:Release>:-flto>)
 endif()
