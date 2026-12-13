@@ -63,6 +63,7 @@ struct Options {
     std::uint32_t ticks    = 2048;
     int           reps     = 3;
     int           cpu      = -1;
+    bool          realtime = false;
     double        warm_frac = 0.1;  // 命令流前 10% 作预热，不计入统计
 };
 
@@ -100,6 +101,7 @@ void usage() {
         "  --ticks N         价格档数（默认 2048）\n"
         "  --reps R          回放轮数（默认 3）\n"
         "  --cpu N           绑定逻辑核（-1 不绑）\n"
+        "  --realtime        提高线程优先级（需权限）\n"
         "  --warm-frac F     前 F 比例作预热（默认 0.1）\n",
         stderr);
 }
@@ -400,6 +402,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             opt.cpu = std::atoi(v);
+        } else if (a == "--realtime") {
+            opt.realtime = true;
         } else if (a == "--warm-frac") {
             if (!value(v)) {
                 usage();
@@ -428,6 +432,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::printf("pinned to cpu %d\n", opt.cpu);
+    }
+    if (opt.realtime) {
+        if (!affinity::set_realtime_priority(err)) {
+            std::fprintf(stderr, "zrm_replay: realtime priority failed: %s\n", err.c_str());
+        } else {
+            std::printf("realtime priority set\n");
+        }
     }
     TscClock::calibrate();
 
