@@ -13,7 +13,7 @@ include/zrm/   内核（头文件，模板）：types / messages / order_pool / 
 src/           冷路径（.cpp）：json / config_loader / shm / segment / process / service
 apps/zrmatch/  服务入口 main.cpp（角色分发）
 tests/         test_main / test_core / test_matcher / test_diff / test_config / test_segment
-benchmarks/    bench.cpp（内核微基准）
+benchmarks/    bench.cpp（内核微基准）/ xproc_bench.cpp（跨进程）/ replay_bench.cpp（跨仓库对照回放）
 docs/          8 篇设计文档
 ```
 
@@ -46,6 +46,26 @@ CMake 变量 `ZRM_ZRQUEUE_INCLUDE_DIR` / `ZRM_ZRLOG_INCLUDE_DIR` / `ZRM_FMT_INCL
 
 `--ring` 另跑一组：producer 写 `match_in`、consumer 批量取并撮合，测饱和吞吐与单条 RTT。
 `--cpu` 绑 producer、`--cpu2` 绑 consumer，必须不同物理核。
+
+**对照基准 `zrm_replay`**：与 `D:\work\zrmatch_engine` 回放**同一条中性命令流**，测纯撮合延迟，
+用来跨仓库公平比较内核。两侧基准各自的默认负载不同（我们含市价/保护价/撤单，引擎是"买卖同价即成交"
+的最优路径），不喂同一条流就无法比较。
+
+```bash
+# 生成中性命令流（任一仓库跑一次即可）
+./build/Release/zrm_replay --gen mixed.csv --products 8 --count 1000000 --seed 1
+# 本仓库回放
+./build/Release/zrm_replay --replay mixed.csv --reps 3 --cpu 12
+# 引擎侧回放（benchmarks/bench.cpp 的 --replay，价格带须与生成一致）
+./build/Release/zrm_bench --replay mixed.csv --reps 3 --kernel-core 12
+```
+
+中性流 CSV 列：`seq,order_id,price,qty,symbol,user_id,side,type,op`（枚举值与两侧一致）。
+两侧回放必须报**相同事件数**才能证明负载一致（当前 8 产品混合流两侧都是 ~1.87 事件/命令）。
+
+**基准陷阱（已修正）**：`zrm_bench` 曾用 2^20/2^21 的超大池/索引（工作集是生产配置的 4 倍），
+同负载 p50 从 ~47ns 虚高到 ~176ns、吞吐从 ~21M 掉到 ~9M——量到的是缓存局部性，不是撮合能力。
+现改为与生产一致的 `DefaultShard`（2^18/2^19）。**跨仓库/跨配置比较内核时，池/索引尺寸必须一致。**
 
 跨进程基准 `zrm_xbench`：**先起 matcher，再跑它**。它附着到 matcher 的共享段，
 本进程同时当 gateway + publisher，测真实三进程链路。
@@ -131,23 +151,29 @@ gateway ──match_in──▶ matcher ──match_out──▶ publisher
 
 ## 实测
 
-2026-12-12，Release `/O2 /GL /DNDEBUG`，**未绑核**。100 万条命令、每产品 2048 档、3 轮取中位数：
+**内核微基准**（2026-12-13，Release `/O2 /GL /DNDEBUG`，绑 P 核 12，100 万条命令、每产品 2048 档、
+5 轮取中位数）。池/索引已改为与生产一致的 `DefaultShard`（2^18/2^19）：
 
-| 产品数 | 吞吐 | p50 | p99 | p99.9 |
-|---|---|---|---|---|
-| 1 | 9.45 M/s | 176 ns | 313 ns | 451 ns |
-| 10 | 9.00 M/s | 178 ns | 332 ns | 498 ns |
-| 100 | 9.00 M/s | 178 ns | 365 ns | 586 ns |
-| 1000 | 7.53 M/s | 186 ns | 463 ns | 782 ns |
+| 产品数 | 吞吐 | p50 | p90 | p99 | p99.9 |
+|---|---|---|---|---|---|
+| 1 | 26.24 M/s | 41.4 ns | 162.3 ns | 201.0 ns | 293.1 ns |
+| 10 | 22.85 M/s | 46.1 ns | 172.3 ns | 219.7 ns | 331.2 ns |
+| 100 | 19.12 M/s | 49.4 ns | 170.3 ns | 213.0 ns | 311.2 ns |
+| 1000 | 9.73 M/s | 171.6 ns | 225.0 ns | 401.3 ns | 632.3 ns |
+
+**重要修正**：此前记录的 9.0–9.45 M/s、p50 176–186 ns 是被基准自身的超大池（2^20/2^21，
+工作集 4 倍）污染的——量的是缓存局部性而非撮合能力。改用生产尺寸后 1–100 产品吞吐翻倍、
+p50 降到 41–49 ns；1000 产品仍 ~9.7 M/s，因 1000 个簿本身工作集约 160MB 超 L3，是真实内存墙。
 
 测试：62 个用例、2189 项检查全部通过（Windows 与 Linux VM 两侧一致）。
 
-1000 产品四轮复测：吞吐 7.02 / 7.33 / 7.45 / 7.53 M/s，p99.9 1201 / 839 / 912 / 782 ns。
-**吞吐四轮全部达标（>5M）；p99.9 有一轮 1201ns 超出 1µs。**
+**与 zrmatch_engine 对照**（`zrm_replay` 回放同一条 8 产品混合命令流，同池尺寸 2^18/2^19，
+绑 P 核 12，5 轮）：本仓库 p50 45.4 ns / 20.5 M cmd/s，引擎 p50 58.1 ns / 16.7 M cmd/s；
+两侧事件数一致（~1.87 事件/命令，证负载相同）。**同负载同池尺寸下两者同一水平**，
+此前"差 8 倍"是负载不同 + 池尺寸不同叠加所致，不是内核差距。
 
-绑核实测（1000 产品）：不绑核 6.78/7.19 M；绑 P 核 12 6.79/6.85 M（p99.9 846.7 ns）；
-绑 E 核 4 4.23 M（p99.9 1178.6 ns）；绑核 + `--realtime` 5.95 M。
-**绑核不提升吞吐；`--realtime` 有负收益（默认关闭）。P/E 核差异真实：选错核掉三分之一。**
+绑核实测（1000 产品，旧大池口径，趋势仍成立）：不绑核 6.78/7.19 M；绑 P 核 12 6.79/6.85 M；
+绑 E 核 4 4.23 M；绑核 + `--realtime` 5.95 M。P/E 核差异真实：选错核掉三分之一。
 `--cpus` 按 `EfficiencyClass` 分类，**数值越大性能越高，P 核是最大那一档，不是 0**。
 
 环基准（`--ring`，1000 产品，绑 P 核 12/14，两轮）：吞吐 5.90–7.01 M（纯内核 5.81–6.88 M，
