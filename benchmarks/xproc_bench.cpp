@@ -32,10 +32,35 @@
 #include "zrm/messages.hpp"
 #include "zrm/segment.hpp"
 #include "zrm/types.hpp"
+#include "zrqueue.h"  // SpinPause / SpinYield / SpinNothing
 
 using namespace zrm;
 
 namespace {
+
+// 空转策略：pause（_mm_pause，默认）/ yield（让出）/ nothing（纯忙等）。
+enum class SpinMode { Yield, Pause, Nothing };
+
+template <class Policy>
+void spin_hint() noexcept {
+    Policy::hint();
+}
+
+// 忙等策略分派。默认 Pause；yield 会把线程交还调度器，尾延迟最差。
+void latency_spin(SpinMode mode) noexcept {
+    switch (mode) {
+        case SpinMode::Pause:
+            spin_hint<zrqueue::SpinPause>();
+            break;
+        case SpinMode::Nothing:
+            spin_hint<zrqueue::SpinNothing>();
+            break;
+        case SpinMode::Yield:
+        default:
+            std::this_thread::yield();
+            break;
+    }
+}
 
 struct Options {
     std::string   config_path;
@@ -51,6 +76,7 @@ struct Options {
     int           cpu      = -1;     // 绑本进程主线程（gateway / latency 线程）
     int           cpu2     = -1;     // 绑 publisher 线程（仅 throughput）
     bool          realtime = false;  // 主线程与 publisher 线程都提为高优先级
+    SpinMode      spin     = SpinMode::Pause;  // 所有忙等点的空转策略；pause 尾延迟最好
     bool          stop     = false;  // 结束后请求撮合进程停机
 };
 
@@ -123,10 +149,10 @@ void drain_all(MatchOut& out, std::uint32_t batch) {
     }
 }
 
-// 自旋 push 一条命令；环满时让出（撮合进程在另一个进程里消费）。
-void push_one(MatchIn& in, const OrderRequest& c) {
+// 自旋 push 一条命令；环满时按 spin 策略空转（撮合进程在另一个进程里消费）。
+void push_one(MatchIn& in, const OrderRequest& c, SpinMode spin) {
     while (!in.try_push_value(c)) {
-        std::this_thread::yield();
+        latency_spin(spin);
     }
 }
 
@@ -155,7 +181,7 @@ double run_throughput(Segment& seg,
             affinity::set_realtime_priority(err);
         }
         while (go.load(std::memory_order_acquire) == false) {
-            std::this_thread::yield();
+            latency_spin(opt.spin);
         }
         for (;;) {
             std::size_t n = 0;
@@ -179,7 +205,7 @@ double run_throughput(Segment& seg,
                 t_end.store(TscClock::now(), std::memory_order_release);
                 break;
             }
-            std::this_thread::yield();
+            latency_spin(opt.spin);
         }
     });
 
@@ -187,19 +213,19 @@ double run_throughput(Segment& seg,
 
     // 预热：灌入 warm 并等它们全部处理完，再开始计时。
     for (const OrderRequest& c : warm) {
-        push_one(in, c);
+        push_one(in, c, opt.spin);
     }
     while (terminals.load(std::memory_order_acquire) < warm_n) {
-        std::this_thread::yield();
+        latency_spin(opt.spin);
     }
 
     const auto wall0 = std::chrono::steady_clock::now();
     const std::uint64_t t0 = TscClock::now();
     for (const OrderRequest& c : timed) {
-        push_one(in, c);
+        push_one(in, c, opt.spin);
     }
     while (t_end.load(std::memory_order_acquire) == 0) {
-        std::this_thread::yield();
+        latency_spin(opt.spin);
     }
     pub.join();
 
@@ -226,14 +252,14 @@ Latency run_latency(Segment& seg,
 
     // 预热：灌入 warm 并等到终态回报，丢弃其延迟。
     for (const OrderRequest& c : warm) {
-        push_one(in, c);
+        push_one(in, c, opt.spin);
     }
     std::uint64_t warm_done = 0;
     while (warm_done < warm.size()) {
         std::size_t n = 0;
         const ExecutionReport* b = out.front_bulk(opt.batch, n);
         if (n == 0) {
-            std::this_thread::yield();
+            latency_spin(opt.spin);
             continue;
         }
         for (std::size_t i = 0; i < n; ++i) {
@@ -251,13 +277,13 @@ Latency run_latency(Segment& seg,
     for (const OrderRequest& c : timed) {
         OrderRequest cmd = c;
         cmd.ts_in = TscClock::now();  // 入环前打点
-        push_one(in, cmd);
+        push_one(in, cmd, opt.spin);
         // 等到这条命令的终态回报：kind 非 Fill 且 order_id 匹配。
         for (;;) {
             std::size_t n = 0;
             const ExecutionReport* b = out.front_bulk(opt.batch, n);
             if (n == 0) {
-                std::this_thread::yield();
+                latency_spin(opt.spin);
                 continue;
             }
             bool done = false;
@@ -292,7 +318,8 @@ void usage() {
     std::fputs(
         "usage: zrm_xbench --config <path> [--instance <name>] [--mode throughput|latency]\n"
         "                  [--count N] [--seed S] [--id-base N] [--batch N] [--wait-ms N]\n"
-        "                  [--reps R] [--warmup-reps R] [--cpu N] [--cpu2 N] [--realtime] [--stop]\n"
+        "                  [--reps R] [--warmup-reps R] [--cpu N] [--cpu2 N] [--realtime]\n"
+        "                  [--spin yield|pause|nothing] [--stop]\n"
         "\n"
         "Attaches to a running `zrmatch ... matcher` and drives it as gateway+publisher.\n"
         "  --reps     repeat R times (default 1); each rep uses fresh order ids\n"
@@ -300,6 +327,7 @@ void usage() {
         "  --cpu      pin the main (gateway/latency) thread\n"
         "  --cpu2     pin the publisher thread (throughput mode only); must differ from --cpu\n"
         "  --realtime raise priority of the main and publisher threads (needs privilege)\n"
+        "  --spin     空转策略: pause(_mm_pause,默认) / yield(让出) / nothing(纯忙等)\n"
         "  --id-base  first order id (default 1); use a fresh value to re-run against the\n"
         "             same long-running matcher, else ids collide with orders still in the book\n"
         "  --stop     ask the matcher to stop when done (default: leave it running)\n",
@@ -397,6 +425,22 @@ int main(int argc, char** argv) {
             opt.cpu2 = static_cast<int>(u);
         } else if (a == "--realtime") {
             opt.realtime = true;
+        } else if (a == "--spin") {
+            if (!value(v)) {
+                usage();
+                return 1;
+            }
+            const std::string s = v;
+            if (s == "yield") {
+                opt.spin = SpinMode::Yield;
+            } else if (s == "pause") {
+                opt.spin = SpinMode::Pause;
+            } else if (s == "nothing") {
+                opt.spin = SpinMode::Nothing;
+            } else {
+                std::fprintf(stderr, "zrm_xbench: --spin must be yield|pause|nothing\n");
+                return 1;
+            }
         } else if (a == "--stop") {
             opt.stop = true;
         } else {
@@ -472,10 +516,12 @@ int main(int argc, char** argv) {
     // 若从 1 重新编号会撞上 kReasonDupOrderId，测出的就不是正常撮合了。
     g.next_id = opt.id_base == 0 ? 1 : opt.id_base;
 
+    const char* spin_name =
+        opt.spin == SpinMode::Pause ? "pause" : (opt.spin == SpinMode::Nothing ? "nothing" : "yield");
     std::printf("config: symbols=%zu count=%" PRIu64 " warmup=%" PRIu64 " seed=%" PRIu64
-                " mode=%s batch=%u reps=%d\n",
+                " mode=%s batch=%u reps=%d spin=%s\n",
                 cfg.symbols.size(), opt.count, warm_n, opt.seed, opt.mode.c_str(), opt.batch,
-                opt.reps);
+                opt.reps, spin_name);
 
     SegmentControl& ctl = seg.control();
     const std::uint64_t cmd_before = ctl.commands.load(std::memory_order_relaxed);
