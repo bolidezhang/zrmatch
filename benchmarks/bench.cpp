@@ -27,10 +27,14 @@
 #include "zrm/shard.hpp"
 #include "zrm/sink.hpp"
 #include "zrm/types.hpp"
+#include "bench_spin.hpp"
 
 using namespace zrm;
 
 namespace {
+
+using zrm::bench::SpinMode;
+using zrm::bench::latency_spin;
 
 // 基准用的分片：与 DefaultShard 同尺寸（池 2^18、索引 2^19），与生产配置和
 // zrmatch_engine 基准一致。曾用 2^20/2^21（工作集 4 倍）保证"1000 产品 × 100 万命令
@@ -49,6 +53,7 @@ struct Options {
     int           cpu      = -1;     // 绑定的逻辑核；-1 不绑
     int           cpu2     = -1;     // 环基准里 consumer 的核；-1 不绑
     bool          realtime = false;  // 高优先级（需权限）
+    SpinMode      spin     = SpinMode::Pause;  // 忙等点的空转策略；pause 尾延迟最好
     bool          ring     = false;  // 另跑经过 match_in 环的双线程基准
 };
 
@@ -161,7 +166,7 @@ double throughput_pass(const ShardConfig& cfg, const std::vector<OrderRequest>& 
 // 饱和吞吐：producer 尽力 push，consumer 批量取并撮合，直到送完全部命令。
 double ring_throughput(const ShardConfig& cfg, const std::vector<OrderRequest>& warm,
                        const std::vector<OrderRequest>& timed, std::uint32_t batch,
-                       int consumer_cpu, bool realtime) {
+                       int consumer_cpu, bool realtime, SpinMode spin) {
     auto in = std::make_unique<MatchIn>();
     BenchShard shard(cfg);
     std::vector<ExecutionReport> buf(kEventBuf);
@@ -184,7 +189,7 @@ double ring_throughput(const ShardConfig& cfg, const std::vector<OrderRequest>& 
         }
         ready.fetch_add(1, std::memory_order_release);
         while (go.load(std::memory_order_acquire) == 0) {
-            std::this_thread::yield();
+            latency_spin(spin);
         }
         for (;;) {
             std::size_t n = 0;
@@ -202,26 +207,26 @@ double ring_throughput(const ShardConfig& cfg, const std::vector<OrderRequest>& 
             if (consumed.load(std::memory_order_relaxed) >= timed.size()) {
                 break;
             }
-            std::this_thread::yield();
+            latency_spin(spin);
         }
         t1.store(TscClock::now(), std::memory_order_release);
     });
 
     ready.fetch_add(1, std::memory_order_release);
     while (ready.load(std::memory_order_acquire) < 2) {
-        std::this_thread::yield();
+        latency_spin(spin);
     }
     t0.store(TscClock::now(), std::memory_order_relaxed);
     go.store(1, std::memory_order_release);
 
     for (const OrderRequest& c : timed) {
         while (!in->try_push_value(c)) {
-            std::this_thread::yield();
+            latency_spin(spin);
         }
     }
     // 等 consumer 把最后一批处理完并记录结束时间。
     while (t1.load(std::memory_order_acquire) == 0) {
-        std::this_thread::yield();
+        latency_spin(spin);
     }
     consumer.join();
 
@@ -237,7 +242,7 @@ double ring_throughput(const ShardConfig& cfg, const std::vector<OrderRequest>& 
 // 两个 rdtsc 在同一台机器上，差值即往返 tick 数。
 Latency ring_latency(const ShardConfig& cfg, const std::vector<OrderRequest>& warm,
                      const std::vector<OrderRequest>& timed, int consumer_cpu, bool realtime,
-                     std::vector<std::uint64_t>& lat) {
+                     SpinMode spin, std::vector<std::uint64_t>& lat) {
     auto in = std::make_unique<MatchIn>();
     BenchShard shard(cfg);
     std::vector<ExecutionReport> buf(kEventBuf);
@@ -263,14 +268,14 @@ Latency ring_latency(const ShardConfig& cfg, const std::vector<OrderRequest>& wa
         }
         ready.fetch_add(1, std::memory_order_release);
         while (go.load(std::memory_order_acquire) == 0) {
-            std::this_thread::yield();
+            latency_spin(spin);
         }
         std::uint64_t seen = 0;
         while (seen < timed.size()) {
             std::size_t n = 0;
             const OrderRequest* b = in->front_bulk(1, n);
             if (n == 0) {
-                std::this_thread::yield();
+                latency_spin(spin);
                 continue;
             }
             for (std::size_t i = 0; i < n; ++i) {
@@ -287,7 +292,7 @@ Latency ring_latency(const ShardConfig& cfg, const std::vector<OrderRequest>& wa
 
     ready.fetch_add(1, std::memory_order_release);
     while (ready.load(std::memory_order_acquire) < 2) {
-        std::this_thread::yield();
+        latency_spin(spin);
     }
     go.store(1, std::memory_order_release);
 
@@ -295,10 +300,10 @@ Latency ring_latency(const ShardConfig& cfg, const std::vector<OrderRequest>& wa
         OrderRequest c = timed[i];
         c.ts_in = TscClock::now();  // producer 打点：入环前
         while (!in->try_push_value(c)) {
-            std::this_thread::yield();
+            latency_spin(spin);
         }
         while (done.load(std::memory_order_acquire) <= i) {
-            std::this_thread::yield();
+            latency_spin(spin);
         }
     }
     consumer.join();
@@ -363,6 +368,16 @@ int main(int argc, char** argv) {
             opt.ring = true;
         } else if (a == "--realtime") {
             opt.realtime = true;
+        } else if (a == "--spin") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "zrm_bench: --spin needs yield|pause|nothing\n");
+                return 1;
+            }
+            const std::string s = argv[++i];
+            if (!zrm::bench::parse_spin(s, opt.spin)) {
+                std::fprintf(stderr, "zrm_bench: --spin must be yield|pause|nothing\n");
+                return 1;
+            }
         } else if (a == "--cpus") {
             for (const auto& c : affinity::cpus()) {
                 std::printf("cpu %-3u %s\n", c.index, c.performance ? "P" : "E");
@@ -375,7 +390,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "usage: zrm_bench [samples] [--products N] [--ticks N] "
                          "[--seed S] [--reps R] [--cpu N] [--cpu2 N] [--realtime] "
-                         "[--ring] [--cpus]\n");
+                         "[--spin yield|pause|nothing] [--ring] [--cpus]\n");
             return 1;
         }
     }
@@ -415,10 +430,11 @@ int main(int argc, char** argv) {
     const std::vector<OrderRequest> warm = generate(cfg, warm_n, g);
     const std::vector<OrderRequest> timed = generate(cfg, opt.samples, g);
 
-    std::printf("config: products=%u ticks=%u samples=%llu warmup=%llu seed=%llu reps=%d\n",
+    const char* spin_name = zrm::bench::spin_name(opt.spin);
+    std::printf("config: products=%u ticks=%u samples=%llu warmup=%llu seed=%llu reps=%d spin=%s\n",
                 opt.products, opt.ticks, static_cast<unsigned long long>(opt.samples),
                 static_cast<unsigned long long>(warm_n),
-                static_cast<unsigned long long>(opt.seed), opt.reps);
+                static_cast<unsigned long long>(opt.seed), opt.reps, spin_name);
 
     std::vector<double> mins, p50s, p90s, p99s, p999s, maxs, tps;
     std::vector<std::uint64_t> lat;
@@ -453,8 +469,9 @@ int main(int argc, char** argv) {
         std::vector<std::uint64_t> rlat;
         std::vector<double> rmins, rp50s, rp90s, rp99s, rp999s, rmaxs;
         for (int r = 0; r < opt.reps; ++r) {
-            rtps.push_back(ring_throughput(cfg, warm, timed, 64, opt.cpu2, opt.realtime));
-            const Latency l = ring_latency(cfg, warm, timed, opt.cpu2, opt.realtime, rlat);
+            rtps.push_back(ring_throughput(cfg, warm, timed, 64, opt.cpu2, opt.realtime, opt.spin));
+            const Latency l =
+                ring_latency(cfg, warm, timed, opt.cpu2, opt.realtime, opt.spin, rlat);
             rmins.push_back(l.min);
             rp50s.push_back(l.p50);
             rp90s.push_back(l.p90);

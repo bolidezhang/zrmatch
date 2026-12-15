@@ -32,35 +32,14 @@
 #include "zrm/messages.hpp"
 #include "zrm/segment.hpp"
 #include "zrm/types.hpp"
-#include "zrqueue.h"  // SpinPause / SpinYield / SpinNothing
+#include "bench_spin.hpp"
 
 using namespace zrm;
 
 namespace {
 
-// 空转策略：pause（_mm_pause，默认）/ yield（让出）/ nothing（纯忙等）。
-enum class SpinMode { Yield, Pause, Nothing };
-
-template <class Policy>
-void spin_hint() noexcept {
-    Policy::hint();
-}
-
-// 忙等策略分派。默认 Pause；yield 会把线程交还调度器，尾延迟最差。
-void latency_spin(SpinMode mode) noexcept {
-    switch (mode) {
-        case SpinMode::Pause:
-            spin_hint<zrqueue::SpinPause>();
-            break;
-        case SpinMode::Nothing:
-            spin_hint<zrqueue::SpinNothing>();
-            break;
-        case SpinMode::Yield:
-        default:
-            std::this_thread::yield();
-            break;
-    }
-}
+using zrm::bench::SpinMode;
+using zrm::bench::latency_spin;
 
 struct Options {
     std::string   config_path;
@@ -431,13 +410,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             const std::string s = v;
-            if (s == "yield") {
-                opt.spin = SpinMode::Yield;
-            } else if (s == "pause") {
-                opt.spin = SpinMode::Pause;
-            } else if (s == "nothing") {
-                opt.spin = SpinMode::Nothing;
-            } else {
+            if (!zrm::bench::parse_spin(s, opt.spin)) {
                 std::fprintf(stderr, "zrm_xbench: --spin must be yield|pause|nothing\n");
                 return 1;
             }
@@ -516,8 +489,7 @@ int main(int argc, char** argv) {
     // 若从 1 重新编号会撞上 kReasonDupOrderId，测出的就不是正常撮合了。
     g.next_id = opt.id_base == 0 ? 1 : opt.id_base;
 
-    const char* spin_name =
-        opt.spin == SpinMode::Pause ? "pause" : (opt.spin == SpinMode::Nothing ? "nothing" : "yield");
+    const char* spin_name = zrm::bench::spin_name(opt.spin);
     std::printf("config: symbols=%zu count=%" PRIu64 " warmup=%" PRIu64 " seed=%" PRIu64
                 " mode=%s batch=%u reps=%d spin=%s\n",
                 cfg.symbols.size(), opt.count, warm_n, opt.seed, opt.mode.c_str(), opt.batch,
