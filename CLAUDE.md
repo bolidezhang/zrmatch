@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 仓库现状
 
-已实现**最简撮合内核**（单进程单线程单分片），不是纯文档仓库。没有 git 仓库（`git rev-parse` 失败）。
+已实现**最简撮合内核**（单进程单线程单分片），不是纯文档仓库。已在 git 管理下（`main` 分支）。
 
 ```text
 include/zrm/   内核（头文件，模板）：types / messages / order_pool / order_index /
@@ -14,6 +14,7 @@ src/           冷路径（.cpp）：json / config_loader / shm / segment / proc
 apps/zrmatch/  服务入口 main.cpp（角色分发）
 tests/         test_main / test_core / test_matcher / test_diff / test_config / test_segment
 benchmarks/    bench.cpp（内核微基准）/ xproc_bench.cpp（跨进程）/ replay_bench.cpp（跨仓库对照回放）
+               bench_spin.hpp（两个基准共用的 SpinMode / latency_spin / parse_spin / spin_name）
 docs/          8 篇设计文档
 ```
 
@@ -46,6 +47,11 @@ CMake 变量 `ZRM_ZRQUEUE_INCLUDE_DIR` / `ZRM_ZRLOG_INCLUDE_DIR` / `ZRM_FMT_INCL
 
 `--ring` 另跑一组：producer 写 `match_in`、consumer 批量取并撮合，测饱和吞吐与单条 RTT。
 `--cpu` 绑 producer、`--cpu2` 绑 consumer，必须不同物理核。
+
+`--spin yield|pause|nothing`（默认 `pause`）控制所有忙等点的空转策略；`zrm_bench` 与 `zrm_xbench`
+共用 `benchmarks/bench_spin.hpp` 里的同一份 `SpinMode` / `latency_spin` / `parse_spin` / `spin_name`。
+`zrm_bench` 的环基准原先固定用 `std::this_thread::yield()`，改为复用这套策略后同配置
+p50 394.6 → 331.5 ns、max 5.8 ms → 69.7 µs。
 
 **对照基准 `zrm_replay`**：与 `D:\work\zrmatch_engine` 回放**同一条中性命令流**，测纯撮合延迟，
 用来跨仓库公平比较内核。两侧基准各自的默认负载不同（我们含市价/保护价/撤单，引擎是"买卖同价即成交"
@@ -146,7 +152,7 @@ gateway ──match_in──▶ matcher ──match_out──▶ publisher
 - MSVC 19.51（VS 18 Community）：`C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`
 - CMake 4.4.3：`D:\work\cmake-4.4.3-windows-x86_64\bin\cmake.exe`
 - `cl` / `g++` / `clang++` / `ninja` 不在 PATH 上
-- Windows 本机无 Linux 编译环境（WSL 未安装，无 Docker，无 MinGW）。Linux 侧（`shm.cpp` / `process.cpp` 的 POSIX 分支）已在 VirtualBox 虚拟机 `ubuntu2204`（192.168.10.15，Ubuntu 22.04.5，4 vCPU，g++ 11.4.0 / CMake 4.4.0）上编译验证：5 个目标 0 error，62 用例 / 2189 检查全过，三进程链路（共享段 + SPSC 环）`stalls=0 dropped=0`。源码经 `git bundle` 同步，两侧同一 commit。
+- Windows 本机无 Linux 编译环境（WSL 未安装，无 Docker，无 MinGW）。Linux 侧（`shm.cpp` / `process.cpp` 的 POSIX 分支）已在 VirtualBox 虚拟机 `ubuntu2204`（192.168.10.15，Ubuntu 22.04.5，4 vCPU，g++ 11.4.0 / CMake 4.4.0）上编译验证：6 个目标 0 error，62 用例 / 2189 检查全过，三进程链路（共享段 + SPSC 环）`stalls=0 dropped=0`。源码经 `git bundle` 同步，两侧同一 commit。
 - CPU：Intel Core Ultra 5 125H，14 核 18 线程，P+E 混合架构
 
 ## 实测
@@ -237,6 +243,28 @@ Windows 线程优先级管不了内核中断与 DPC，Linux `SCHED_FIFO` 在虚�
 
 基准方法：命令流预生成；`rdtsc` 逐条计时进直方图；多轮取中位数。**空闲和非饱和场景要单独测**，饱和压测会掩盖热路径里的系统调用。
 
+### Linux VM 复测（`ubuntu2204`，2026-12-15）
+
+环境同上（Ubuntu 22.04.5，4 vCPU，g++ 11.4.0，Release `-O3 -flto`）。同步到 `e63f9b2`
+（含 `bench_spin.hpp` 抽取与 `zrm_bench --spin`）后重编译：**6 个目标 0 error**、15 条 warning
+（12 条是 `segment.hpp` 里 MSVC 专用 `#pragma warning` 被 GCC 忽略，3 条是 lto-wrapper 串行 LTRANS 提示），
+**62 用例 / 2189 检查全过**。matcher 绑核 3，xbench 主线程绑核 1、publisher 绑核 2。
+
+| 基准 | p50 | p99 | p99.9 | max | 吞吐 |
+|---|---|---|---|---|---|
+| `zrm_bench` 内核（1000 产品，100 万条，3 轮） | 212.4 ns | 704.5 ns | 1185.3 ns | 3.88 ms | 5.20 M cmd/s [5.20, 9.63] |
+| `zrm_bench --ring`（单条 RTT，绑核 1/3） | 338.6 ns | 1169.3 ns | 1851.1 ns | 7.51 ms | 4.84 M cmd/s [4.81, 6.35] |
+| `zrm_replay`（8 产品回放，3 轮） | 66.1 ns | 292.5 ns | 452.8 ns | 0.45 ms | 18.89 M cmd/s |
+| `zrm_xbench --mode latency`（1 预热 + 3 计时） | 501.6 ns [226.4, 559.7] | 975.1 ns | 1522.0 ns [1264.2, 2316.8] | 462.9 ms | — |
+
+跨进程那轮 `stalls=0 dropped=0`。**这组数字只能当功能验证**：max 出现 3.9 ms / 7.5 ms / 462.9 ms
+这种量级是虚拟化层抢占，与代码无关（`stalls=0` 排除了环满背压）。
+
+**`zrm_xbench --mode throughput` 在这台 VM 上两次都没跑成**：第一次 xbench 启动时 matcher 还没建好
+`/zrm_default_shard0`，报 `cannot attach: segment not found`（启动竞争）；第二次在共享段就绪后启动，
+600 秒内没有任何输出（stdout 经 `tail` 缓冲，进程不结束就不打印），且对 SIGTERM 无响应、需 SIGKILL。
+**根因未定位**——在长驻 matcher 上跑它之前，先确认 matcher 已就绪，并留意它可能不返回。
+
 ## 数字的来源约定
 
 文档里的性能数字分两类，任何新增数字都必须归类：**实测**（标注来源）或**估算**（标注"估"，不得作为承诺）。
@@ -244,6 +272,7 @@ Windows 线程优先级管不了内核中断与 DPC，Linux `SCHED_FIFO` 在虚�
 ## 待办
 
 - 隔离核后重测 p99.9（绑核已实现且实测，但未隔离核；Windows 无原生隔离核）。
+- `zrm_xbench --mode throughput` 在 Ubuntu VM 上挂住未返回（2026-12-15，SIGTERM 无响应需 SIGKILL），根因未定位。
 - Linux 侧已编译验证（VirtualBox `ubuntu2204`，见上）；尚未在裸金属 Linux + 隔离核上测 p99.9。
 - 需要更大余量时：紧凑顶层表、批次预取、大页（`docs/03` §7）。
 - 两项业务规则未定：保护价市价单余量是挂簿还是撤销（当前实现为挂簿）；单笔最大扫档数 / 数量上限。

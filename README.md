@@ -18,7 +18,7 @@ zrmatch/
 ├── src/              冷路径（.cpp）：JSON、配置、共享内存、进程管理、三个角色
 ├── apps/zrmatch/     服务入口
 ├── tests/            单元、语义、差分、配置、共享段与三进程端到端测试
-├── benchmarks/       内核微基准 / 跨进程基准 / 跨仓库对照回放
+├── benchmarks/       内核微基准 / 跨进程基准 / 跨仓库对照回放（共用 bench_spin.hpp）
 ├── config/           示例配置
 └── docs/             设计文档（8 篇）
 ```
@@ -77,6 +77,9 @@ VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ct
 ./build/Release/zrm_replay --gen mixed.csv --products 8 --count 1000000 --seed 1
 ./build/Release/zrm_replay --replay mixed.csv --reps 5 --cpu 12
 ```
+
+`--spin yield|pause|nothing`（默认 `pause`）控制所有忙等点的空转策略；`zrm_bench` 与 `zrm_xbench`
+共用 `benchmarks/bench_spin.hpp` 里的同一份实现。
 
 绑核（可选）：
 
@@ -184,6 +187,9 @@ P 核与 E 核的吞吐差异是真实的：同一二进制、同一命令流，
 未绑核时 p99.9 曾高达 10µs，绑两个 P 核后降到约 1.1µs——尾延时全靠绑核。
 仍超 1µs 是因为没有隔离核。详见 [docs/06 §2.1.2](docs/06-validation-and-risks.md)。
 
+> **默认空转策略已从 `yield` 改为 `pause`**（与 `zrm_xbench` 一致）：同配置下环基准
+> p50 394.6 → 331.5 ns（−16%）、max 5.8 ms → 69.7 µs。上表是改之前的 `yield` 口径。
+
 **跨进程基准（`zrm_xbench`，Windows 裸机，gateway 核10 / matcher 核12 / publisher 核14，
 均带 `--realtime`，空转策略默认 `pause`，8 产品）**：
 
@@ -234,6 +240,28 @@ VirtualBox 虚拟机：Ubuntu 22.04.5，4 vCPU（每核 1 线程），g++ 11.4.0
 > **与 Windows 结论相反**：Windows 裸机上 `--realtime` 对尾延迟无效（线程优先级管不了内核
 > 中断/DPC），而 Linux `SCHED_FIFO` 在虚拟机里能把 p99.9 降约 5 倍。但这仍是 4 vCPU
 > 虚拟机，p99.9 区间宽达 51–394 µs，**只用于功能验证，不可与 Windows 裸机数字横向比较**。
+
+### Linux 虚拟机复测（`ubuntu2204`，2026-12-15）
+
+同一台 VirtualBox 虚拟机（Ubuntu 22.04.5，4 vCPU，g++ 11.4.0，Release `-O3 -flto`），
+同步到 `e63f9b2` 后重编译：**6 个目标 0 error**、15 条 warning（12 条是 `segment.hpp` 里 MSVC 专用
+`#pragma warning` 被 GCC 忽略，3 条是 lto-wrapper 串行 LTRANS 提示），**62 用例 / 2189 检查全过**。
+matcher 绑核 3，xbench 主线程绑核 1、publisher 绑核 2。
+
+| 基准 | p50 | p99 | p99.9 | max | 吞吐 |
+|---|---|---|---|---|---|
+| `zrm_bench` 内核（1000 产品，100 万条，3 轮） | 212.4 ns | 704.5 ns | 1185.3 ns | 3.88 ms | 5.20 M cmd/s [5.20, 9.63] |
+| `zrm_bench --ring`（单条 RTT，绑核 1/3） | 338.6 ns | 1169.3 ns | 1851.1 ns | 7.51 ms | 4.84 M cmd/s [4.81, 6.35] |
+| `zrm_replay`（8 产品回放，3 轮） | 66.1 ns | 292.5 ns | 452.8 ns | 0.45 ms | 18.89 M cmd/s |
+| `zrm_xbench --mode latency`（1 预热 + 3 计时） | 501.6 ns [226.4, 559.7] | 975.1 ns | 1522.0 ns [1264.2, 2316.8] | 462.9 ms | — |
+
+跨进程那轮 `stalls=0 dropped=0`。**这组数字只能当功能验证**：max 出现 3.9 ms / 7.5 ms / 462.9 ms
+这种量级是虚拟化层抢占，与代码无关（`stalls=0` 排除了环满背压）。
+
+**`zrm_xbench --mode throughput` 两次都没跑成**：第一次 xbench 启动时 matcher 还没建好
+`/zrm_default_shard0`，报 `cannot attach: segment not found`（启动竞争）；第二次在共享段就绪后启动，
+600 秒内没有任何输出，且对 SIGTERM 无响应、需 SIGKILL。**根因未定位**，在长驻 matcher 上跑它之前
+先确认 matcher 已就绪，并留意它可能不返回。
 
 
 ## 设计文档
