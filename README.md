@@ -18,10 +18,46 @@ zrmatch/
 ├── src/              冷路径（.cpp）：JSON、配置、共享内存、进程管理、三个角色
 ├── apps/zrmatch/     服务入口
 ├── tests/            单元、语义、差分、配置、共享段与三进程端到端测试
-├── benchmarks/       内核微基准 / 跨进程基准 / 跨仓库对照回放（共用 bench_spin.hpp）
+├── benchmarks/       内核微基准 / 跨进程基准 / 回放基准（共用 bench_spin.hpp）
 ├── config/           示例配置
 └── docs/             设计文档（8 篇）
 ```
+
+## 架构
+
+三个独立进程经共享内存段的两个 SPSC 环通信：
+
+```text
+sequencer ──match_in──▶ matcher ──match_out──▶ distributor
+  定序                   撮合服务                 分发服务
+      OrderRequest 64B            ExecutionReport 64B
+      SpscRingBuffer 环           SpscRingBuffer 环
+```
+
+- **sequencer（定序）**：给到达的命令定序并写入 `match_in`，同时在 `ts_in` 打点（内核不读时钟）。
+- **matcher（撮合服务）**：从 `match_in` 批量取命令，逐条 `Shard::process`，事件经 `RingSink`
+  批量写进 `match_out`；唯一创建共享段并 placement-new 构造环的进程。
+- **distributor（分发服务）**：从 `match_out` 读出事件并分发（演示里写到文件/终端）。
+
+内核（`include/zrm/`，全为头文件模板）是无指针的纯状态机：
+
+- `Shard<Orders, IndexCap>`：一个分片的全部撮合状态，含
+  - `OrderPool`：定长订单池（默认 2^18 槽 × 64B 节点，`OrderNode` 一条缓存行），LIFO 空闲栈，
+    启动时逐页预触；
+  - `OrderIndex`：订单号 → 槽位的开放寻址哈希（默认 2^19 槽 × 16B，线性探测 + 回移删除，
+    负载因子 ≤ 0.5）；
+  - 各产品 `SymbolBook`。
+- `SymbolBook`：买卖各一个 `DenseLadder`（tick 网格价格梯：占用位图 + 缓存最优档；`Level` 16B，
+  每档一条侵入式 FIFO 链；节点 `prev`/`next` 是 32 位槽位下标而非指针，整簿可按偏移重定位）。
+- `Matcher`：单产品撮合逻辑，价格优先、时间优先；支持限价单、市价单、保护价市价单与撤单。
+- `ReportSink` concept：内核只依赖五个 noexcept 事件方法；生产用 `RingSink`
+  （`alloc_bulk` 预留 → 就地写 → `commit` 一次发布），测试/基准用 `BufferSink`。
+
+关键约束：热路径零分配、零锁、零系统调用、零异常、不读时钟；价格数量为 64 位定点整数；
+时间优先用到达序号（`seq`）而非墙钟；`trade_id` = `symbol(32b) | epoch(32b) | per_symbol_seq(64b)`，
+确定性可重放。共享段布局与创建/附着规则见 [docs/03](docs/03-matching-kernel.md)。
+
+命令行子命令与标志：`sequencer`（定序）、`matcher`（撮合服务）、`distributor`（分发服务）。
 
 ## 构建与运行
 
@@ -45,16 +81,16 @@ ctest --test-dir build --output-on-failure
 VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ctrl+Shift+P` →
 `Tasks: Run Task` 选测试 / 基准 / 演示，或 `F5` 选调试配置。
 
-三个角色是独立进程，经共享内存通信：
+三个角色是独立进程，经共享内存通信：**sequencer（定序）→ matcher（撮合服务）→ distributor（分发服务）**。
 
 ```bash
-# 一键演示：拉起 matcher 与 publisher 子进程，本进程发命令
+# 一键演示：拉起 matcher 与 distributor 子进程，本进程发命令
 ./build/Release/zrmatch --config config/shard0.json demo --count 1000000
 
 # 或分三个终端
 ./build/Release/zrmatch --config config/shard0.json matcher
-./build/Release/zrmatch --config config/shard0.json publisher --dump events.csv
-./build/Release/zrmatch --config config/shard0.json gateway --count 1000000
+./build/Release/zrmatch --config config/shard0.json distributor --dump events.csv
+./build/Release/zrmatch --config config/shard0.json sequencer --count 1000000
 
 # 清理残留的共享段（POSIX 上需要；Windows 上句柄全关后自动消失）
 ./build/Release/zrmatch --config config/shard0.json clean
@@ -66,14 +102,14 @@ VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ct
 ./build/Release/zrm_bench 1000000 --products 1000 --ticks 2048 --reps 5 \
     --ring --cpu 12 --cpu2 14
 
-# 跨进程基准：先起 matcher，再用 xbench 附着上去（本进程当 gateway + publisher）
+# 跨进程基准：先起 matcher，再用 xbench 附着上去（本进程当 sequencer + distributor）
 ./build/Release/zrmatch --config config/shard0.json matcher --cpu 12 &
 ./build/Release/zrm_xbench --config config/shard0.json --count 2000000 \
     --mode throughput --cpu 10 --cpu2 14
 ./build/Release/zrm_xbench --config config/shard0.json --count 200000 \
     --mode latency --id-base 5000000 --cpu 10
 
-# 跨仓库对照：生成中性命令流，本仓库回放（zrmatch_engine 侧用 zrm_bench --replay 回放同一文件）
+# 回放基准：把预生成的中性命令流回放给内核
 ./build/Release/zrm_replay --gen mixed.csv --products 8 --count 1000000 --seed 1
 ./build/Release/zrm_replay --replay mixed.csv --reps 5 --cpu 12
 ```
@@ -92,10 +128,10 @@ VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ct
 ./build/Release/zrmatch --config config/shard0.json matcher --cpu 12
 ./build/Release/zrm_bench 1000000 --products 1000 --cpu 12 --realtime
 
-# 三进程演示：三个角色各绑一个核。gateway 与 matcher 不能同核
+# 三进程演示：三个角色各绑一个核。sequencer 与 matcher 不能同核
 # （两个自旋进程挤一个核会互相饿死，程序会拒绝启动）。
 ./build/Release/zrmatch --config config/shard0.json demo --count 1000000 \
-    --matcher-cpu 12 --publisher-cpu 14 --gateway-cpu 10
+    --matcher-cpu 12 --distributor-cpu 14 --sequencer-cpu 10
 ```
 
 不传 `--cpu` 时由 OS 调度，这是默认行为。
@@ -135,17 +171,7 @@ VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ct
 
 > **重要修正**：早期版本的内核基准用了 2^20/2^21 的超大池/索引（工作集是生产配置的 4 倍），
 > 量到的是缓存局部性而非撮合能力——当时记录的 9.0–9.45 M/s、p50 176–186 ns 偏低。
-> 改为生产尺寸后 1–100 产品吞吐翻倍、p50 降到 41–72 ns。**跨仓库/跨配置比较内核时，池尺寸必须一致。**
-
-**跨仓库对照**（`zrm_replay`，回放同一条 8 产品混合命令流，同池尺寸 2^18/2^19，绑 P 核 12，5 轮）：
-
-| 内核 | p50 | p99 | 吞吐 |
-|---|---|---|---|
-| 本仓库 | 44.7 ns | 223.0 ns | 22.1 M 笔/秒 |
-| zrmatch_engine | 58.1 ns | 237.0 ns | 16.7 M 笔/秒 |
-
-两侧事件数一致（~1.87 事件/命令），证负载相同。**同负载同池尺寸下两者同一水平**；
-此前"差 8 倍"是负载不同 + 池尺寸不同叠加所致，不是内核差距。用法见 [CLAUDE.md](CLAUDE.md) 的对照基准一节。
+> 改为生产尺寸后 1–100 产品吞吐翻倍、p50 降到 41–72 ns。**跨配置比较内核时，池尺寸必须一致。**
 
 1000 产品的簿与索引工作集约 160MB，远超 L2/L3，每条命令要付 3 次 DRAM 缺失
 （簿头 → 档位 → 订单节点），因此 1000 产品仍是 ~9 M/s 的内存墙，与产品数少时差距大。
@@ -190,12 +216,12 @@ P 核与 E 核的吞吐差异是真实的：同一二进制、同一命令流，
 > **默认空转策略已从 `yield` 改为 `pause`**（与 `zrm_xbench` 一致）：同配置下环基准
 > p50 394.6 → 331.5 ns（−16%）、max 5.8 ms → 69.7 µs。上表是改之前的 `yield` 口径。
 
-**跨进程基准（`zrm_xbench`，Windows 裸机，gateway 核10 / matcher 核12 / publisher 核14，
+**跨进程基准（`zrm_xbench`，Windows 裸机，sequencer 核10 / matcher 核12 / distributor 核14，
 均带 `--realtime`，空转策略默认 `pause`，8 产品）**：
 
 | 指标 | 结果（2 轮预热 + 7 轮计时，中位数 [min, max]） |
 |---|---|
-| 吞吐（gateway→matcher→publisher，三核） | 14.16 M cmd/s [13.72, 15.84]，`stalls=0` |
+| 吞吐（sequencer→matcher→distributor，三核） | 14.16 M cmd/s [13.72, 15.84]，`stalls=0` |
 | 端到端 p50 | 420.7 ns [418.7, 425.3] |
 | 端到端 p90 | 483.4 ns [482.1, 486.1] |
 | 端到端 p99 | 566.9 ns [564.2, 575.6] |
@@ -224,7 +250,7 @@ P 核与 E 核的吞吐差异是真实的：同一二进制、同一命令流，
 
 VirtualBox 虚拟机：Ubuntu 22.04.5，4 vCPU（每核 1 线程），g++ 11.4.0，Release `-O3 -flto`。
 源码经 `git bundle` 同步、同一 commit 编译，**POSIX 分支（共享段 + 三进程链路）首次运行验证**，
-`stalls=0 dropped=0`。matcher 绑核 1、gateway 绑核 2、publisher 绑核 3，5 轮（2 预热 + 3 计时）。
+`stalls=0 dropped=0`。matcher 绑核 1、sequencer 绑核 2、distributor 绑核 3，5 轮（2 预热 + 3 计时）。
 
 | 指标 | 绑核 | 绑核 + `--realtime` | 变化 |
 |---|---|---|---|
@@ -246,7 +272,7 @@ VirtualBox 虚拟机：Ubuntu 22.04.5，4 vCPU（每核 1 线程），g++ 11.4.0
 同一台 VirtualBox 虚拟机（Ubuntu 22.04.5，4 vCPU，g++ 11.4.0，Release `-O3 -flto`），
 同步到 `e63f9b2` 后重编译：**6 个目标 0 error**、15 条 warning（12 条是 `segment.hpp` 里 MSVC 专用
 `#pragma warning` 被 GCC 忽略，3 条是 lto-wrapper 串行 LTRANS 提示），**62 用例 / 2189 检查全过**。
-matcher 绑核 3，xbench 主线程绑核 1、publisher 绑核 2。
+matcher 绑核 3，xbench 主线程绑核 1、distributor 绑核 2。
 
 | 基准 | p50 | p99 | p99.9 | max | 吞吐 |
 |---|---|---|---|---|---|

@@ -36,8 +36,8 @@ namespace {
 using zrm::bench::SpinMode;
 using zrm::bench::latency_spin;
 
-// 基准用的分片：与 DefaultShard 同尺寸（池 2^18、索引 2^19），与生产配置和
-// zrmatch_engine 基准一致。曾用 2^20/2^21（工作集 4 倍）保证"1000 产品 × 100 万命令
+// 基准用的分片：与 DefaultShard 同尺寸（池 2^18、索引 2^19），与生产配置一致。
+// 曾用 2^20/2^21（工作集 4 倍）保证"1000 产品 × 100 万命令
 // 不池满"，但那是缓存局部性污染的来源：同负载 p50 从 ~47ns 涨到 ~176ns。
 // 1000 产品 × 100 万命令的活单量受撤单流约束，远小于 2^18，不会池满。
 using BenchShard = DefaultShard;

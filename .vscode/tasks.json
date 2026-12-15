@@ -69,7 +69,7 @@
         },
         {
             // 需先启动 matcher（用上面的 "run: matcher (pinned)" 任务，或另开终端）。
-            // xbench 附着到它的共享段，本进程同时当 gateway + publisher。
+            // xbench 附着到它的共享段，本进程同时当 sequencer + distributor。
             "label": "run: xbench throughput (attach to matcher)",
             "type": "shell",
             "command": "${workspaceFolder}/build/Release/zrm_xbench.exe",

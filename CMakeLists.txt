@@ -90,10 +90,10 @@ add_test(NAME zrm_tests COMMAND zrm_tests)
 add_executable(zrm_bench benchmarks/bench.cpp)
 target_link_libraries(zrm_bench PRIVATE zrm_engine)
 
-# ---- 跨进程基准：附着到运行中的 matcher，本进程当 gateway + publisher ----
+# ---- 跨进程基准：附着到运行中的 matcher，本进程当 sequencer + distributor ----
 add_executable(zrm_xbench benchmarks/xproc_bench.cpp)
 target_link_libraries(zrm_xbench PRIVATE zrm_engine)
 
-# ---- 对照基准：与 zrmatch_engine 回放同一条中性命令流（--gen / --replay）----
+# ---- 回放基准：生成 / 回放中性命令流（--gen / --replay）----
 add_executable(zrm_replay benchmarks/replay_bench.cpp)
 target_link_libraries(zrm_replay PRIVATE zrm_engine)

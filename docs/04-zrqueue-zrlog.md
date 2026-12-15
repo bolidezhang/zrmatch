@@ -194,5 +194,5 @@ LONG WINAPI zrmatch_unhandled_filter(PEXCEPTION_POINTERS info) {
   线程抢占中断处理时机。功能保留，默认关闭。实测数据见 [06 §2.1.1](06-validation-and-risks.md)。
 
 **同一物理核的 SMT 兄弟不能各绑一个自旋线程**——两者会互抢执行端口，实际吞吐
-低于单线程。`run_demo` 校验 `--gateway-cpu != --matcher-cpu`，但无法阻止用户把
+低于单线程。`run_demo` 校验 `--sequencer-cpu != --matcher-cpu`，但无法阻止用户把
 两个角色绑到 SMT 兄弟上；选核时用 `--cpus` 的 P/E 标记，并把三个角色分散到不同物理核。

@@ -1,25 +1,17 @@
-// 对照基准：与 zrmatch_engine 回放同一条中性命令流，测纯撮合延迟。
-//
-// 背景：两个仓库各自的默认内核基准喂的命令流不同（我们的是含市价单/保护价/撤单的
-// 混合流，引擎的是"买卖同价即成交"的最优路径），p50 相差约 8 倍，但那不是内核快慢，
-// 是负载不同。本基准把命令流固定成一份中性 CSV，两侧回放同一份，才可比。
+// 回放基准：生成 / 回放一份中性命令流 CSV，测纯撮合延迟。
 //
 // 用法：
-//   生成（只需在任一仓库跑一次，产出中性流文件）：
+//   生成（只需跑一次，产出中性流文件）：
 //     zrm_replay --gen mixed.csv --products 8 --count 1000000 --seed 1
-//   回放（两侧各跑，喂同一个文件）：
+//   回放：
 //     zrm_replay --replay mixed.csv --reps 3 --cpu 12
-//     zrm_bench  --replay mixed.csv --reps 3 --kernel-core 12   （引擎侧）
 //
-// 中性流格式（每行一条，无表头；枚举值与两侧一致）：
+// 中性流格式（每行一条，无表头）：
 //   seq,order_id,price,qty,symbol,user_id,side,type,op
 //   side: 0=Buy 1=Sell   type: 0=Limit 1=Market 2=MarketProtected   op: 0=New 1=Cancel
 //
-// 计时口径与两侧内核基准一致：rdtsc 夹住单条 process/on_command，逐条进直方图；
+// 计时口径与内核微基准一致：rdtsc 夹住单条 process，逐条进直方图；
 // 吞吐另跑一轮不逐条计时。命令流前 10% 作预热（不计入统计），使簿状态连续。
-//
-// 注意：两侧撮合语义实现可能不同（如保护价市价单余量挂簿 vs 撤销），同一条命令
-// 可能产生不同成交结果与事件数。延迟对比反映的是"整套实现"的差异，其中含语义差。
 
 #include <algorithm>
 #include <cstdint>
@@ -42,12 +34,12 @@ using namespace zrm;
 
 namespace {
 
-// 与 zrmatch_engine 内核基准同尺寸的池/索引（2^18 / 2^19），保证工作集可比。
+// 与内核基准同尺寸的池/索引（2^18 / 2^19），保证工作集可比。
 // 默认 Shard 就是这一尺寸（kOrdersPerShard / kIndexPerShard）。
 //
 // 实测教训：把池/索引放大到 2^20 / 2^21（工作集 4 倍）后，同一负载的 p50 从 ~47ns
 // 涨到 ~176ns、吞吐从 ~21M 掉到 ~9M——纯粹是缓存局部性变差，与撮合算法无关。
-// 内核基准若要跨仓库对比，池/索引尺寸必须一致，否则量到的是内存层次差异。
+// 内核基准若要在不同配置之间对比，池/索引尺寸必须一致，否则量到的是内存层次差异。
 using BenchShard = DefaultShard;
 
 constexpr std::size_t kEventBuf = 65536;

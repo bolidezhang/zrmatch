@@ -1,7 +1,7 @@
 #pragma once
 
 // 演示与基准用的确定性命令流生成器（splitmix64，无外部状态）。
-// gateway 角色与内核微基准共用，保证两端负载一致。
+// sequencer 角色与内核微基准共用，保证两端负载一致。
 
 #include <algorithm>
 #include <cstddef>

@@ -174,7 +174,7 @@ TEST(segment_rejects_missing) {
     CHECK(!err.empty());
 }
 
-// 三个独立进程：matcher（撮合）、gateway（写 match_in）、publisher（读 match_out）。
+// 三个独立进程：matcher（撮合）、sequencer（写 match_in）、distributor（读 match_out）。
 TEST(e2e_three_processes) {
     const std::string instance = "zrm_e2e";
     const ShardConfig cfg = make_cfg();
@@ -203,10 +203,10 @@ TEST(e2e_three_processes) {
     }
     CHECK(held);
 
-    const bool s2 = s1 && proc::spawn_self({"--child", "publisher", cfg_path, instance, dump_path},
+    const bool s2 = s1 && proc::spawn_self({"--child", "distributor", cfg_path, instance, dump_path},
                                            p, err);
     CHECK(s2);
-    const bool s3 = s2 && proc::spawn_self({"--child", "gateway", cfg_path, instance}, g, err);
+    const bool s3 = s2 && proc::spawn_self({"--child", "sequencer", cfg_path, instance}, g, err);
     CHECK(s3);
 
     int grc = -1;

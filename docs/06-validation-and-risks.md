@@ -130,9 +130,9 @@ Windows 无原生隔离核，只能靠亲和性 + 优先级近似。
 
 ### 2.1.3 跨进程基准实测（`zrm_xbench`，2026-12-12）
 
-`zrm_xbench` 附着到**已运行**的 `zrmatch matcher` 共享段，本进程同时扮演 gateway
-（写 `match_in`）与 publisher（读 `match_out`），测真实三进程链路的数字。
-两个进程、三个线程（gateway / matcher / publisher）各占一个 P 核。
+`zrm_xbench` 附着到**已运行**的 `zrmatch matcher` 共享段，本进程同时扮演 sequencer
+（写 `match_in`）与 distributor（读 `match_out`），测真实三进程链路的数字。
+两个进程、三个线程（sequencer / matcher / distributor）各占一个 P 核。
 
 测法：先起 matcher（`--cpu 12`），再跑
 `zrm_xbench --config config/shard0.json --count N --mode throughput --cpu 10 --cpu2 14`。
@@ -143,7 +143,7 @@ Windows 无原生隔离核，只能靠亲和性 + 优先级近似。
 
 | 指标 | 跨进程实测 |
 |---|---|
-| 吞吐（gateway→matcher→publisher） | 12.2–12.5 M cmd/s（三次 12.36 / 12.49 / 12.23） |
+| 吞吐（sequencer→matcher→distributor） | 12.2–12.5 M cmd/s（三次 12.36 / 12.49 / 12.23） |
 | 端到端单条延迟（push → 终态回报被消费） | p50 451 ns、p99 752 ns、p99.9 2803 ns |
 
 口径核对：`[diag]` 同时打印 TSC 与 `steady_clock` 两种耗时，两者一致（如 404.5 / 404.6 ms），
@@ -151,11 +151,11 @@ Windows 无原生隔离核，只能靠亲和性 + 优先级近似。
 
 **为什么跨进程吞吐（12.4 M）高于纯内核单线程（同 workload 9.6–10.0 M）**：
 纯内核基准是单线程串行"取命令 → 撮合 → 写事件"；跨进程是三核流水线，
-gateway、matcher、publisher 并行，吞吐由最慢的一环决定，而不是三者相加。
+sequencer、matcher、distributor 并行，吞吐由最慢的一环决定，而不是三者相加。
 同样的命令流，两边的事件数几乎相同（4124432 vs 4124617），说明 workload 一致，
 差异来自并行度，不是测错了。
 
-**publisher 绑哪个核会影响结果**：`--cpu2 14` 得 14.06 M，`--cpu2 15` 得 10.88 M，
+**distributor 绑哪个核会影响结果**：`--cpu2 14` 得 14.06 M，`--cpu2 15` 得 10.88 M，
 同一份代码、同一 workload。说明 P 核之间也有差异（可能是一个核上有更多后台中断）。
 
 **注意**：这是 8 产品配置。1000 产品的簿与索引工作集约 160MB，缓存缺失更多，
@@ -187,7 +187,7 @@ throughput: 11.11 M cmd/s  [min 7.90, max 14.96]  stalls=2541629
 ```
 
 `stalls`（match_out 满自旋）从 10 万涨到 254 万。此时测出的"吞吐"实际受限于
-publisher 的消费速度，而不是撮合能力——出口环成了瓶颈。**结论：跨进程吞吐基准
+distributor 的消费速度，而不是撮合能力——出口环成了瓶颈。**结论：跨进程吞吐基准
 要在干净 matcher 上、配合 `--warmup-reps` 测；长时间压测的数字反映的是整链路背压。**
 
 **2. 延迟模式的 p99.9 抖动极大（无隔离核）**。
@@ -205,7 +205,7 @@ p50/p99 极稳（波动 < 4%），但 p99.9 在 7.7µs–50µs 之间跳，单�
 而 p50/p99 在有绑核时已经可用。
 
 **3. `--realtime` 对尾延迟无效（实测）**。
-`zrm_xbench --realtime` 把主线程与 publisher 线程提到 `THREAD_PRIORITY_TIME_CRITICAL`；
+`zrm_xbench --realtime` 把主线程与 distributor 线程提到 `THREAD_PRIORITY_TIME_CRITICAL`；
 matcher 也有同款 `--realtime`。四种组合实测（20 万条 × 2 预热 + 5 计时）：
 
 | 配置 | p50（中位） | p99（中位） | p99.9（中位） | max 范围 |
@@ -286,7 +286,7 @@ books_[symbol] → 最优档 Level → 档首 OrderNode
 
 ### 3.5 端到端
 
-三个独立进程（matcher / gateway / publisher）经共享内存段通信：20000 条命令全部处理，控制块计数与事件数一致，publisher 写出的事件行数与控制块事件数相等。
+三个独立进程（sequencer / matcher / distributor）经共享内存段通信：20000 条命令全部处理，控制块计数与事件数一致，distributor 写出的事件行数与控制块事件数相等。
 
 ## 4. 平台验证
 

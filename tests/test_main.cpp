@@ -1,5 +1,5 @@
 // 测试入口。带 --child <role> <config> <instance> 参数时作为子进程扮演一个角色，
-// 供端到端测试拉起真实的 matcher / publisher / gateway 进程。
+// 供端到端测试拉起真实的 matcher / distributor / sequencer 进程。
 
 #include <cstdio>
 #include <cstring>
@@ -59,20 +59,20 @@ int run_child(int argc, char** argv) {
         opt.stats_interval_ms = 0;  // 测试中不输出周期性统计
         return zrm::run_matcher(cfg, opt);
     }
-    if (role == "publisher") {
-        zrm::PublisherOptions opt;
+    if (role == "distributor") {
+        zrm::DistributorOptions opt;
         opt.instance = instance;
         opt.timeout_ms = 30000;
         if (argc >= 4) {
             opt.dump_file = argv[3];
         }
-        return zrm::run_publisher(cfg, opt);
+        return zrm::run_distributor(cfg, opt);
     }
-    if (role == "gateway") {
-        zrm::GatewayOptions opt;
+    if (role == "sequencer") {
+        zrm::SequencerOptions opt;
         opt.instance = instance;
         opt.count = 20000;
-        return zrm::run_gateway(cfg, opt);
+        return zrm::run_sequencer(cfg, opt);
     }
     std::fprintf(stderr, "child: unknown role %s\n", role.c_str());
     return 64;

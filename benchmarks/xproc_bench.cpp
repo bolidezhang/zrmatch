@@ -1,12 +1,12 @@
 // 跨进程基准：附着到**已在运行**的 zrmatch 撮合进程的共享段，本进程同时扮演
-// gateway（写 match_in）与 publisher（读 match_out），测真实三进程链路的数字。
+// sequencer（写 match_in）与 distributor（读 match_out），测真实三进程链路的数字。
 //
 // 用法：
 //   1) 先启动撮合进程：  zrmatch --config config/shard0.json matcher --cpu 12
 //   2) 再跑本基准：      zrm_xbench --config config/shard0.json --count 1000000
 //
 // 两种模式：
-//   --mode throughput（默认）—— 双线程：gateway 尽力 push，publisher 持续排空，
+//   --mode throughput（默认）—— 双线程：sequencer 尽力 push，distributor 持续排空，
 //       测整链路吞吐（命令/秒）。结束条件是"已收到 N 条终态回报"。
 //   --mode latency —— 单线程交替：push 一条、等它的终态回报到达再 push 下一条，
 //       测每条命令从入环到回报被消费的端到端延迟。
@@ -52,9 +52,9 @@ struct Options {
     std::uint32_t wait_ms  = 5000;   // 等撮合进程就绪的超时
     int           reps     = 1;      // 多轮重复；每轮取新的一段订单号，互不冲突
     int           warm_reps = 0;     // 不计入统计的预热轮数（消除冷启动爬升）
-    int           cpu      = -1;     // 绑本进程主线程（gateway / latency 线程）
-    int           cpu2     = -1;     // 绑 publisher 线程（仅 throughput）
-    bool          realtime = false;  // 主线程与 publisher 线程都提为高优先级
+    int           cpu      = -1;     // 绑本进程主线程（sequencer / latency 线程）
+    int           cpu2     = -1;     // 绑 distributor 线程（仅 throughput）
+    bool          realtime = false;  // 主线程与 distributor 线程都提为高优先级
     SpinMode      spin     = SpinMode::Pause;  // 所有忙等点的空转策略；pause 尾延迟最好
     bool          stop     = false;  // 结束后请求撮合进程停机
 };
@@ -150,7 +150,7 @@ double run_throughput(Segment& seg,
     std::atomic<std::uint64_t> terminals{0};
     std::atomic<std::uint64_t> t_end{0};
 
-    // publisher 线程：持续排空 match_out，统计终态回报数。
+    // distributor 线程：持续排空 match_out，统计终态回报数。
     std::thread pub([&] {
         std::string err;
         if (opt.cpu2 >= 0) {
@@ -300,12 +300,12 @@ void usage() {
         "                  [--reps R] [--warmup-reps R] [--cpu N] [--cpu2 N] [--realtime]\n"
         "                  [--spin yield|pause|nothing] [--stop]\n"
         "\n"
-        "Attaches to a running `zrmatch ... matcher` and drives it as gateway+publisher.\n"
+        "Attaches to a running `zrmatch ... matcher` and drives it as sequencer+distributor.\n"
         "  --reps     repeat R times (default 1); each rep uses fresh order ids\n"
         "  --warmup-reps  run R extra reps first and exclude them (removes cold-start ramp)\n"
-        "  --cpu      pin the main (gateway/latency) thread\n"
-        "  --cpu2     pin the publisher thread (throughput mode only); must differ from --cpu\n"
-        "  --realtime raise priority of the main and publisher threads (needs privilege)\n"
+        "  --cpu      pin the main (sequencer/latency) thread\n"
+        "  --cpu2     pin the distributor thread (throughput mode only); must differ from --cpu\n"
+        "  --realtime raise priority of the main and distributor threads (needs privilege)\n"
         "  --spin     空转策略: pause(_mm_pause,默认) / yield(让出) / nothing(纯忙等)\n"
         "  --id-base  first order id (default 1); use a fresh value to re-run against the\n"
         "             same long-running matcher, else ids collide with orders still in the book\n"
@@ -541,7 +541,7 @@ int main(int argc, char** argv) {
         std::sort(sorted.begin(), sorted.end());
         const double med = sorted[sorted.size() / 2];
         const auto mm = std::minmax_element(tps.begin(), tps.end());
-        std::printf("\n=== cross-process throughput (gateway -> matcher -> publisher) ===\n");
+        std::printf("\n=== cross-process throughput (sequencer -> matcher -> distributor) ===\n");
         std::printf("throughput: %.2f M cmd/s  [min %.2f, max %.2f]  (%" PRIu64
                     " commands x %d reps, batch=%u)\n",
                     med, *mm.first, *mm.second, opt.count, opt.reps, opt.batch);

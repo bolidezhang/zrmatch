@@ -1,9 +1,9 @@
 // zrmatch：单进程单线程单分片的撮合服务。
 //
 //   zrmatch --config config/shard0.json matcher     撮合服务（创建共享段，循环撮合）
-//   zrmatch --config config/shard0.json gateway     演示生产端：向 match_in 写命令
-//   zrmatch --config config/shard0.json publisher   演示消费端：从 match_out 读事件
-//   zrmatch --config config/shard0.json demo        拉起 matcher + publisher，本进程发命令
+//   zrmatch --config config/shard0.json sequencer   定序：向 match_in 写命令
+//   zrmatch --config config/shard0.json distributor 分发：从 match_out 读事件
+//   zrmatch --config config/shard0.json demo        拉起 matcher + distributor，本进程发命令
 //   zrmatch --config config/shard0.json clean       清理残留的共享段
 //
 // 三个角色是独立进程，通过共享内存里的两个 SPSC 环（match_in / match_out）通信。
@@ -37,9 +37,9 @@ void usage() {
         "\n"
         "roles:\n"
         "  matcher      run the matching service (creates the shared segment)\n"
-        "  gateway      demo producer: write commands into match_in\n"
-        "  publisher    demo consumer: read events from match_out\n"
-        "  demo         spawn matcher + publisher, then send commands\n"
+        "  sequencer    order sequencing: write commands into match_in\n"
+        "  distributor  distribution: read events from match_out\n"
+        "  demo         spawn matcher + distributor, then send commands\n"
         "  clean        remove a leftover shared segment\n"
         "\n"
         "common:\n"
@@ -49,11 +49,11 @@ void usage() {
         "  --realtime                 raise thread priority (needs permission)\n"
         "  --cpus                     list logical cpus and whether each is a P-core\n"
         "\n"
-        "matcher:   --stats-interval-ms <n>  --batch <n>\n"
-        "gateway:   --count <n>  --seed <n>  --batch <n>  --ready-wait-ms <n>  --keep-running\n"
-        "publisher: --dump <file>  --batch <n>  --timeout-ms <n>\n"
-        "demo:      --count <n>  --seed <n>  --matcher-cpu <n>  --publisher-cpu <n>\n"
-        "           --gateway-cpu <n> (must differ from --matcher-cpu)\n",
+        "matcher:     --stats-interval-ms <n>  --batch <n>\n"
+        "sequencer:   --count <n>  --seed <n>  --batch <n>  --ready-wait-ms <n>  --keep-running\n"
+        "distributor: --dump <file>  --batch <n>  --timeout-ms <n>\n"
+        "demo:        --count <n>  --seed <n>  --matcher-cpu <n>  --distributor-cpu <n>\n"
+        "             --sequencer-cpu <n> (must differ from --matcher-cpu)\n",
         stderr);
 }
 
@@ -129,10 +129,10 @@ int main(int argc, char** argv) {
 
     std::string config_path;
     std::string role;
-    zrm::MatcherOptions   mopt;
-    zrm::GatewayOptions   gopt;
-    zrm::PublisherOptions popt;
-    zrm::DemoOptions      dopt;
+    zrm::MatcherOptions     mopt;
+    zrm::SequencerOptions   sopt;
+    zrm::DistributorOptions dopt;
+    zrm::DemoOptions        demo_opt;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -165,72 +165,72 @@ int main(int argc, char** argv) {
                 usage();
                 return 1;
             }
-            mopt.cpu = gopt.cpu = popt.cpu = cpu;
+            mopt.cpu = sopt.cpu = dopt.cpu = cpu;
         } else if (a == "--realtime") {
             mopt.realtime = true;
-            dopt.realtime = true;
+            demo_opt.realtime = true;
         } else if (a == "--matcher-cpu") {
             int cpu = -1;
             if (!value(v) || !parse_cpu(v, cpu)) {
                 usage();
                 return 1;
             }
-            dopt.matcher_cpu = cpu;
-        } else if (a == "--publisher-cpu") {
+            demo_opt.matcher_cpu = cpu;
+        } else if (a == "--distributor-cpu") {
             int cpu = -1;
             if (!value(v) || !parse_cpu(v, cpu)) {
                 usage();
                 return 1;
             }
-            dopt.publisher_cpu = cpu;
-        } else if (a == "--gateway-cpu") {
+            demo_opt.distributor_cpu = cpu;
+        } else if (a == "--sequencer-cpu") {
             int cpu = -1;
             if (!value(v) || !parse_cpu(v, cpu)) {
                 usage();
                 return 1;
             }
-            dopt.gateway_cpu = cpu;
+            demo_opt.sequencer_cpu = cpu;
         } else if (a == "--instance") {
             if (!value(v)) {
                 usage();
                 return 1;
             }
-            mopt.instance = gopt.instance = popt.instance = dopt.instance = v;
+            mopt.instance = sopt.instance = dopt.instance = demo_opt.instance = v;
         } else if (a == "--yield") {
-            mopt.yield_spin = gopt.yield_spin = popt.yield_spin = true;
+            mopt.yield_spin = sopt.yield_spin = dopt.yield_spin = true;
         } else if (a == "--stats-interval-ms") {
             if (!value(v) || !parse_u32(v, mopt.stats_interval_ms)) {
                 usage();
                 return 1;
             }
         } else if (a == "--count") {
-            if (!value(v) || !parse_u64(v, gopt.count)) {
+            if (!value(v) || !parse_u64(v, sopt.count)) {
                 usage();
                 return 1;
             }
-            dopt.count = gopt.count;
+            demo_opt.count = sopt.count;
         } else if (a == "--seed") {
-            if (!value(v) || !parse_u64(v, gopt.seed)) {
+            if (!value(v) || !parse_u64(v, sopt.seed)) {
                 usage();
                 return 1;
             }
-            dopt.seed = gopt.seed;
+            demo_opt.seed = sopt.seed;
         } else if (a == "--ready-wait-ms") {
-            if (!value(v) || !parse_u32(v, gopt.ready_wait_ms)) {
+            if (!value(v) || !parse_u32(v, sopt.ready_wait_ms)) {
                 usage();
                 return 1;
             }
         } else if (a == "--keep-running") {
-            gopt.keep_running = true;
+            sopt.keep_running = true;
         } else if (a == "--dump") {
             if (!value(v)) {
                 usage();
                 return 1;
             }
-            popt.dump_file = v;
-            dopt.dump_file = v;  // demo 会把它转交给 publisher 子进程
+            dopt.dump_file = v;
+            demo_opt.dump_file = v;  // demo 会把它转交给 distributor 子进程
         } else if (a == "--timeout-ms") {
-            if (!value(v) || !parse_u32(v, popt.timeout_ms)) {
+            if (!value(v) || !parse_u32(v, dopt.timeout_ms)) {
                 usage();
                 return 1;
             }
@@ -240,7 +240,7 @@ int main(int argc, char** argv) {
                 usage();
                 return 1;
             }
-            mopt.batch = gopt.batch = popt.batch = b;
+            mopt.batch = sopt.batch = dopt.batch = b;
         } else if (!a.empty() && a[0] != '-' && role.empty()) {
             role = a;
         } else {
@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
         usage();
         return 1;
     }
-    if (role != "matcher" && role != "gateway" && role != "publisher" && role != "demo" &&
+    if (role != "matcher" && role != "sequencer" && role != "distributor" && role != "demo" &&
         role != "clean") {
         std::fprintf(stderr, "zrmatch: unknown role: %s\n", role.c_str());
         usage();
@@ -269,17 +269,17 @@ int main(int argc, char** argv) {
     }
 
     init_logging(role);
-    dopt.config_path = config_path;
+    demo_opt.config_path = config_path;
 
     int rc = 1;
     if (role == "matcher") {
         rc = zrm::run_matcher(cfg, mopt);
-    } else if (role == "gateway") {
-        rc = zrm::run_gateway(cfg, gopt);
-    } else if (role == "publisher") {
-        rc = zrm::run_publisher(cfg, popt);
+    } else if (role == "sequencer") {
+        rc = zrm::run_sequencer(cfg, sopt);
+    } else if (role == "distributor") {
+        rc = zrm::run_distributor(cfg, dopt);
     } else if (role == "demo") {
-        rc = zrm::run_demo(cfg, dopt);
+        rc = zrm::run_demo(cfg, demo_opt);
     } else {
         rc = zrm::run_clean(cfg, mopt.instance);
     }

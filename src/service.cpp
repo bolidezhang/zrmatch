@@ -204,10 +204,10 @@ int match_loop(DefaultShard& shard, Segment& seg, const MatcherOptions& opt) {
     return 0;
 }
 
-// ---------------------------------------------------------------- gateway
+// ---------------------------------------------------------------- sequencer
 
 template <class Spin>
-int gateway_loop(Segment& seg, const ShardConfig& cfg, const GatewayOptions& opt) {
+int sequencer_loop(Segment& seg, const ShardConfig& cfg, const SequencerOptions& opt) {
     MatchIn& in = seg.match_in();
     SegmentControl& ctl = seg.control();
 
@@ -252,7 +252,7 @@ int gateway_loop(Segment& seg, const ShardConfig& cfg, const GatewayOptions& opt
     const double ns_per_cmd =
         (opt.count != 0) ? total_ns / static_cast<double>(opt.count) : 0.0;
     ZRLOG_INFO("sent {} commands, stalls={}, {:.1f} ns/cmd", opt.count, stalls, ns_per_cmd);
-    std::printf("gateway: sent %" PRIu64 " commands, stalls=%" PRIu64 ", %.1f ns/cmd\n",
+    std::printf("sequencer: sent %" PRIu64 " commands, stalls=%" PRIu64 ", %.1f ns/cmd\n",
                 opt.count, stalls, ns_per_cmd);
 
     if (!opt.keep_running) {
@@ -262,10 +262,10 @@ int gateway_loop(Segment& seg, const ShardConfig& cfg, const GatewayOptions& opt
     return 0;
 }
 
-// ---------------------------------------------------------------- publisher
+// ---------------------------------------------------------------- distributor
 
 template <class Spin>
-int publisher_loop(Segment& seg, const PublisherOptions& opt) {
+int distributor_loop(Segment& seg, const DistributorOptions& opt) {
     MatchOut& out = seg.match_out();
     SegmentControl& ctl = seg.control();
 
@@ -355,7 +355,7 @@ int publisher_loop(Segment& seg, const PublisherOptions& opt) {
     const std::uint64_t total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
     ZRLOG_INFO("received events={} accepted={} rejected={} fills={} canceled={} cancel_rejected={} volume={}",
                total, counts[0], counts[1], counts[2], counts[3], counts[4], volume);
-    std::printf("publisher: events=%" PRIu64 " accepted=%" PRIu64 " rejected=%" PRIu64
+    std::printf("distributor: events=%" PRIu64 " accepted=%" PRIu64 " rejected=%" PRIu64
                 " fills=%" PRIu64 " canceled=%" PRIu64 " cancel_rejected=%" PRIu64
                 " volume=%" PRIu64 "\n",
                 total, counts[0], counts[1], counts[2], counts[3], counts[4], volume);
@@ -398,10 +398,10 @@ int run_matcher(const ShardConfig& cfg, const MatcherOptions& opt) {
     return rc;
 }
 
-int run_gateway(const ShardConfig& cfg, const GatewayOptions& opt) {
+int run_sequencer(const ShardConfig& cfg, const SequencerOptions& opt) {
     install_signal_handlers();
     TscClock::calibrate();
-    apply_pinning(opt.cpu, false, "gateway");
+    apply_pinning(opt.cpu, false, "sequencer");
 
     Segment seg;
     std::string err;
@@ -410,16 +410,16 @@ int run_gateway(const ShardConfig& cfg, const GatewayOptions& opt) {
         std::fprintf(stderr, "zrmatch: %s\n", err.c_str());
         return 2;
     }
-    const int rc = opt.yield_spin ? gateway_loop<SpinYield>(seg, cfg, opt)
-                                  : gateway_loop<SpinPause>(seg, cfg, opt);
+    const int rc = opt.yield_spin ? sequencer_loop<SpinYield>(seg, cfg, opt)
+                                  : sequencer_loop<SpinPause>(seg, cfg, opt);
     seg.close();
     return rc;
 }
 
-int run_publisher(const ShardConfig& cfg, const PublisherOptions& opt) {
+int run_distributor(const ShardConfig& cfg, const DistributorOptions& opt) {
     install_signal_handlers();
     TscClock::calibrate();
-    apply_pinning(opt.cpu, false, "publisher");
+    apply_pinning(opt.cpu, false, "distributor");
 
     Segment seg;
     std::string err;
@@ -428,8 +428,8 @@ int run_publisher(const ShardConfig& cfg, const PublisherOptions& opt) {
         std::fprintf(stderr, "zrmatch: %s\n", err.c_str());
         return 2;
     }
-    const int rc = opt.yield_spin ? publisher_loop<SpinYield>(seg, opt)
-                                  : publisher_loop<SpinPause>(seg, opt);
+    const int rc = opt.yield_spin ? distributor_loop<SpinYield>(seg, opt)
+                                  : distributor_loop<SpinPause>(seg, opt);
     seg.close();
     return rc;
 }
@@ -447,7 +447,7 @@ int run_clean(const ShardConfig& cfg, const std::string& instance) {
 int run_demo(const ShardConfig& cfg, const DemoOptions& opt) {
     std::string err;
     proc::Child matcher;
-    proc::Child publisher;
+    proc::Child distributor;
     const std::vector<std::string> base = {"--config", opt.config_path, "--instance", opt.instance};
     std::vector<std::string> args = base;
     args.push_back("matcher");
@@ -465,52 +465,52 @@ int run_demo(const ShardConfig& cfg, const DemoOptions& opt) {
         return 2;
     }
     args = base;
-    args.push_back("publisher");
+    args.push_back("distributor");
     args.push_back("--timeout-ms");
     args.push_back("30000");
     if (!opt.dump_file.empty()) {
         args.push_back("--dump");
         args.push_back(opt.dump_file);
     }
-    if (opt.publisher_cpu >= 0) {
+    if (opt.distributor_cpu >= 0) {
         args.push_back("--cpu");
-        args.push_back(std::to_string(opt.publisher_cpu));
+        args.push_back(std::to_string(opt.distributor_cpu));
     }
-    if (!proc::spawn_self(args, publisher, err)) {
-        std::fprintf(stderr, "zrmatch: spawn publisher failed: %s\n", err.c_str());
+    if (!proc::spawn_self(args, distributor, err)) {
+        std::fprintf(stderr, "zrmatch: spawn distributor failed: %s\n", err.c_str());
         proc::kill(matcher);
         return 2;
     }
 
-    GatewayOptions gopt;
+    SequencerOptions gopt;
     gopt.instance = opt.instance;
     gopt.count    = opt.count;
     gopt.seed     = opt.seed;
-    // gateway 与 matcher 会互相自旋等待对方推进环；绑到同一个核会互相饿死。
-    // 因此 gateway 默认不绑，只有显式给出 --gateway-cpu 才绑，且校验不与 matcher 冲突。
-    if (opt.gateway_cpu >= 0) {
-        if (opt.gateway_cpu == opt.matcher_cpu) {
+    // sequencer 与 matcher 会互相自旋等待对方推进环；绑到同一个核会互相饿死。
+    // 因此 sequencer 默认不绑，只有显式给出 --sequencer-cpu 才绑，且校验不与 matcher 冲突。
+    if (opt.sequencer_cpu >= 0) {
+        if (opt.sequencer_cpu == opt.matcher_cpu) {
             std::fprintf(stderr,
-                         "zrmatch: --gateway-cpu must differ from --matcher-cpu "
+                         "zrmatch: --sequencer-cpu must differ from --matcher-cpu "
                          "(two spinning peers on one core starve each other)\n");
-            proc::kill(publisher);
+            proc::kill(distributor);
             proc::kill(matcher);
             return 1;
         }
-        gopt.cpu = opt.gateway_cpu;
+        gopt.cpu = opt.sequencer_cpu;
     }
-    const int grc = run_gateway(cfg, gopt);
+    const int grc = run_sequencer(cfg, gopt);
 
     int prc = -1;
     int mrc = -1;
     if (grc == 0) {
-        prc = proc::wait(publisher, 60000);
+        prc = proc::wait(distributor, 60000);
         mrc = proc::wait(matcher, 60000);
     }
     if (grc != 0 || prc != 0 || mrc != 0) {
-        proc::kill(publisher);
+        proc::kill(distributor);
         proc::kill(matcher);
-        std::fprintf(stderr, "zrmatch: demo failed (gateway=%d publisher=%d matcher=%d)\n",
+        std::fprintf(stderr, "zrmatch: demo failed (sequencer=%d distributor=%d matcher=%d)\n",
                      grc, prc, mrc);
         return 2;
     }

@@ -1,6 +1,6 @@
 #pragma once
 
-// 三个角色的入口：matcher（撮合服务）、gateway（演示生产端）、publisher（演示消费端）。
+// 三个角色的入口：matcher（撮合服务）、sequencer（定序）、distributor（分发服务）。
 // 三者是独立进程，通过共享内存里的 match_in / match_out 两个 SPSC 环通信。
 // 返回值即进程退出码：0 成功；1 参数或配置错误；2 共享段错误；3 对端未就绪；4 超时。
 
@@ -20,7 +20,7 @@ struct MatcherOptions {
     bool          realtime          = false; // 设高优先级（需权限）
 };
 
-struct GatewayOptions {
+struct SequencerOptions {
     std::string   instance      = "default";
     std::uint64_t count         = 1000000;  // 发送的命令数
     std::uint64_t seed          = 1;
@@ -31,7 +31,7 @@ struct GatewayOptions {
     int           cpu           = -1;
 };
 
-struct PublisherOptions {
+struct DistributorOptions {
     std::string   instance   = "default";
     std::string   dump_file;                // 非空：把事件逐条写入该文件
     std::uint32_t batch      = 64;
@@ -43,21 +43,21 @@ struct PublisherOptions {
 struct DemoOptions {
     std::string   config_path;            // 传给子进程的 --config
     std::string   instance      = "default";
-    std::string   dump_file;              // 非空：转交给 publisher 子进程
+    std::string   dump_file;              // 非空：转交给 distributor 子进程
     std::uint64_t count         = 1000000;
     std::uint64_t seed          = 1;
     int           matcher_cpu   = -1;     // 转交给 matcher 子进程
-    int           publisher_cpu = -1;     // 转交给 publisher 子进程
-    int           gateway_cpu   = -1;     // 本进程（gateway）；不可与 matcher_cpu 相同
+    int           distributor_cpu = -1;     // 转交给 distributor 子进程
+    int           sequencer_cpu   = -1;     // 本进程（sequencer）；不可与 matcher_cpu 相同
     bool          realtime      = false;
 };
 
 int run_matcher(const ShardConfig& cfg, const MatcherOptions& opt);
-int run_gateway(const ShardConfig& cfg, const GatewayOptions& opt);
-int run_publisher(const ShardConfig& cfg, const PublisherOptions& opt);
+int run_sequencer(const ShardConfig& cfg, const SequencerOptions& opt);
+int run_distributor(const ShardConfig& cfg, const DistributorOptions& opt);
 int run_clean(const ShardConfig& cfg, const std::string& instance);
 
-// 一键演示：拉起 matcher 与 publisher 两个子进程，本进程扮演 gateway 发完命令。
+// 一键演示：拉起 matcher 与 distributor 两个子进程，本进程扮演 sequencer 发完命令。
 int run_demo(const ShardConfig& cfg, const DemoOptions& opt);
 
 }  // namespace zrm

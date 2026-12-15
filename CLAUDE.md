@@ -13,8 +13,9 @@ include/zrm/   内核（头文件，模板）：types / messages / order_pool / 
 src/           冷路径（.cpp）：json / config_loader / shm / segment / process / service
 apps/zrmatch/  服务入口 main.cpp（角色分发）
 tests/         test_main / test_core / test_matcher / test_diff / test_config / test_segment
-benchmarks/    bench.cpp（内核微基准）/ xproc_bench.cpp（跨进程）/ replay_bench.cpp（跨仓库对照回放）
+benchmarks/    bench.cpp（内核微基准）/ xproc_bench.cpp（跨进程）/ replay_bench.cpp（中性命令流回放基准）
                bench_spin.hpp（两个基准共用的 SpinMode / latency_spin / parse_spin / spin_name）
+tools/         isolate_core.ps1（Windows 上为撮合核迁移设备中断 / 时钟 tick）+ README-isolate_core.md
 docs/          8 篇设计文档
 ```
 
@@ -53,28 +54,23 @@ CMake 变量 `ZRM_ZRQUEUE_INCLUDE_DIR` / `ZRM_ZRLOG_INCLUDE_DIR` / `ZRM_FMT_INCL
 `zrm_bench` 的环基准原先固定用 `std::this_thread::yield()`，改为复用这套策略后同配置
 p50 394.6 → 331.5 ns、max 5.8 ms → 69.7 µs。
 
-**对照基准 `zrm_replay`**：与 `D:\work\zrmatch_engine` 回放**同一条中性命令流**，测纯撮合延迟，
-用来跨仓库公平比较内核。两侧基准各自的默认负载不同（我们含市价/保护价/撤单，引擎是"买卖同价即成交"
-的最优路径），不喂同一条流就无法比较。
+**回放基准 `zrm_replay`**：生成 / 回放一份中性命令流 CSV，测纯撮合延迟。
 
 ```bash
-# 生成中性命令流（任一仓库跑一次即可）
+# 生成中性命令流（只需跑一次）
 ./build/Release/zrm_replay --gen mixed.csv --products 8 --count 1000000 --seed 1
-# 本仓库回放
+# 回放
 ./build/Release/zrm_replay --replay mixed.csv --reps 3 --cpu 12
-# 引擎侧回放（benchmarks/bench.cpp 的 --replay，价格带须与生成一致）
-./build/Release/zrm_bench --replay mixed.csv --reps 3 --kernel-core 12
 ```
 
-中性流 CSV 列：`seq,order_id,price,qty,symbol,user_id,side,type,op`（枚举值与两侧一致）。
-两侧回放必须报**相同事件数**才能证明负载一致（当前 8 产品混合流两侧都是 ~1.87 事件/命令）。
+中性流 CSV 列：`seq,order_id,price,qty,symbol,user_id,side,type,op`。
 
 **基准陷阱（已修正）**：`zrm_bench` 曾用 2^20/2^21 的超大池/索引（工作集是生产配置的 4 倍），
 同负载 p50 从 ~47ns 虚高到 ~176ns、吞吐从 ~21M 掉到 ~9M——量到的是缓存局部性，不是撮合能力。
-现改为与生产一致的 `DefaultShard`（2^18/2^19）。**跨仓库/跨配置比较内核时，池/索引尺寸必须一致。**
+现改为与生产一致的 `DefaultShard`（2^18/2^19）。**跨配置比较内核时，池/索引尺寸必须一致。**
 
 跨进程基准 `zrm_xbench`：**先起 matcher，再跑它**。它附着到 matcher 的共享段，
-本进程同时当 gateway + publisher，测真实三进程链路。
+本进程同时当 sequencer + distributor，测真实三进程链路。
 
 ```bash
 ./build/Release/zrmatch --config config/shard0.json matcher --cpu 12 &
@@ -97,7 +93,7 @@ p50 394.6 → 331.5 ns、max 5.8 ms → 69.7 µs。
 ./build/Release/zrmatch --config config/shard0.json matcher --cpu 12
 ./build/Release/zrm_bench 1000000 --products 1000 --cpu 12 --realtime
 ./build/Release/zrmatch --config config/shard0.json demo --count 1000000 \
-    --matcher-cpu 12 --publisher-cpu 14 --gateway-cpu 10                  # gateway 不得与 matcher 同核
+    --matcher-cpu 12 --distributor-cpu 14 --sequencer-cpu 10                  # sequencer 不得与 matcher 同核
 ```
 
 ## 架构
@@ -105,7 +101,8 @@ p50 394.6 → 331.5 ns、max 5.8 ms → 69.7 µs。
 数据流（三个独立进程，经共享内存）：
 
 ```text
-gateway ──match_in──▶ matcher ──match_out──▶ publisher
+sequencer ──match_in──▶ matcher ──match_out──▶ distributor
+  定序                   撮合服务                 分发服务
         OrderRequest 64B     ExecutionReport 64B
         SpscRingBuffer        SpscRingBuffer
 ```
@@ -120,7 +117,7 @@ gateway ──match_in──▶ matcher ──match_out──▶ publisher
 
 - `matcher.hpp` 的 `on_command` / `handle_new` / `handle_cancel` / `validate` —— 全部撮合语义。
 - `price_ladder.hpp` 的 `DenseLadder` —— P1 稠密梯（位图 + 缓存最优档）。
-- `service.cpp` 的 `match_loop` / `gateway_loop` / `publisher_loop` —— 三个角色的主循环。
+- `service.cpp` 的 `match_loop` / `sequencer_loop` / `distributor_loop` —— 三个角色的主循环。
 
 ## 实现时必须遵守的约束
 
@@ -154,6 +151,10 @@ gateway ──match_in──▶ matcher ──match_out──▶ publisher
 - `cl` / `g++` / `clang++` / `ninja` 不在 PATH 上
 - Windows 本机无 Linux 编译环境（WSL 未安装，无 Docker，无 MinGW）。Linux 侧（`shm.cpp` / `process.cpp` 的 POSIX 分支）已在 VirtualBox 虚拟机 `ubuntu2204`（192.168.10.15，Ubuntu 22.04.5，4 vCPU，g++ 11.4.0 / CMake 4.4.0）上编译验证：6 个目标 0 error，62 用例 / 2189 检查全过，三进程链路（共享段 + SPSC 环）`stalls=0 dropped=0`。源码经 `git bundle` 同步，两侧同一 commit。
 - CPU：Intel Core Ultra 5 125H，14 核 18 线程，P+E 混合架构
+- `tools/isolate_core.ps1`（管理员 PowerShell）：Windows 上把设备中断 / 时钟 tick 从撮合核迁走
+  （迁移设备亲和 + `GlobalTimerResolutionRequests=1`，带回滚备份）。只用于诊断/压低干扰；
+  **Windows 没有 `isolcpus` 那样的内核级隔离**，真正的 p99.9 < 100ns 需 Linux 裸金属。
+  用法见 `tools/README-isolate_core.md`。
 
 ## 实测
 
@@ -177,11 +178,6 @@ p50 降到 41–72 ns；1000 产品仍 ~9 M/s，因 1000 个簿本身工作集�
 
 测试：62 个用例、2189 项检查全部通过（Windows 与 Linux VM 两侧一致）。
 
-**与 zrmatch_engine 对照**（`zrm_replay` 回放同一条 8 产品混合命令流，同池尺寸 2^18/2^19，
-绑 P 核 12，5 轮）：本仓库 p50 44.7 ns / 22.1 M cmd/s（上一轮 45.4 ns / 20.5 M），
-引擎 p50 58.1 ns / 16.7 M cmd/s；两侧事件数一致（~1.87 事件/命令，证负载相同）。
-**同负载同池尺寸下两者同一水平**，此前"差 8 倍"是负载不同 + 池尺寸不同叠加所致，不是内核差距。
-
 绑核实测（1000 产品，旧大池口径，趋势仍成立）：不绑核 6.78/7.19 M；绑 P 核 12 6.79/6.85 M；
 绑 E 核 4 4.23 M；绑核 + `--realtime` 5.95 M。P/E 核差异真实：选错核掉三分之一。
 `--cpus` 按 `EfficiencyClass` 分类，**数值越大性能越高，P 核是最大那一档，不是 0**。
@@ -191,7 +187,7 @@ p50 降到 41–72 ns；1000 产品仍 ~9 M/s，因 1000 个簿本身工作集�
 差值 ~220 ns 即一次跨核环传递）。**未绑核时 RTT p99.9 曾高达 10µs**，绑两个 P 核后降到 ~1.1µs；
 仍超 1µs 因无隔离核。
 
-跨进程基准（`zrm_xbench`，8 产品，2 预热 + 7 计时，gateway 核10 / matcher 核12 / publisher 核14，
+跨进程基准（`zrm_xbench`，8 产品，2 预热 + 7 计时，sequencer 核10 / matcher 核12 / distributor 核14，
 均带 `--realtime`，空转默认 `pause`）——当前最佳记录：
 吞吐 14.16 M cmd/s [13.72, 15.84]（`stalls=0`，非背压）；端到端 p50 420.7 ns [418.7, 425.3] /
 p90 483.4 ns / p99 566.9 ns [564.2, 575.6] / p99.9 773.9 ns [771.9, 852.0] / max 225.8 µs。
@@ -199,7 +195,7 @@ p50 七轮跨度 6.6 ns、p99.9 跨度 80 ns，可复现性最好。完成判定
 TSC 与 `steady_clock` 交叉核对。延迟模式出口环不紧张，这组更可信。
 
 **空转策略（`--spin`）**：默认 `pause`（`_mm_pause`）。忙等点（`push_one`、延迟/吞吐等待循环、
-publisher 线程）统一走它。同条件实测：`yield` p99.9 可达 4.2µs、max 毫秒级（交还调度器再上核有延迟）；
+distributor 线程）统一走它。同条件实测：`yield` p99.9 可达 4.2µs、max 毫秒级（交还调度器再上核有延迟）；
 `nothing`（纯忙等）p50 455 / p99.9 997；`pause` 最优 p50 421 / p99.9 774。吞吐三者持平（11–14 M）。
 
 **三个已发现的问题**：① p99.9 完全不可承诺（p50/p99 波动 <2%，p99.9 在亚µs–数十µs 跳，
@@ -210,7 +206,7 @@ p50/p99/p99.9 无本质差异，百微秒尖峰依旧——Windows 线程优先�
 **压尾延迟的正解是隔离核**；退一步至少把 matcher 所在物理核的**超线程兄弟核**从其他进程清出来
 （实测：兄弟核被占时 p99.9 可翻数倍）。
 
-`zrm_xbench` 与 `zrmatch` 都有 `--realtime`（主线程 + publisher 线程 / 撮合线程），
+`zrm_xbench` 与 `zrmatch` 都有 `--realtime`（主线程 + distributor 线程 / 撮合线程），
 默认关闭，不作为改善尾延迟的手段。
 
 > **p99.9 不可作承诺。** 上面跨进程数据虽已绑核 + realtime，但**未隔离核**：
@@ -220,7 +216,7 @@ p50/p99/p99.9 无本质差异，百微秒尖峰依旧——Windows 线程优先�
 ### Linux VM 实测（`ubuntu2204`，2026-12-12）
 
 环境：VirtualBox 虚拟机，Ubuntu 22.04.5，4 vCPU（Intel Ultra 5 125H 透传，每核 1 线程），
-g++ 11.4.0，Release `-O3 -flto -DNDEBUG`。matcher 绑核 1、gateway 绑核 2、publisher 绑核 3，
+g++ 11.4.0，Release `-O3 -flto -DNDEBUG`。matcher 绑核 1、sequencer 绑核 2、distributor 绑核 3，
 `zrm_xbench` 5 轮（2 预热 + 3 计时），500 万条吞吐 / 10 万条延迟，8 产品。
 **这是 POSIX 分支（共享段 + 三进程链路）的首次运行验证**，`stalls=0 dropped=0`。
 
@@ -248,7 +244,7 @@ Windows 线程优先级管不了内核中断与 DPC，Linux `SCHED_FIFO` 在虚�
 环境同上（Ubuntu 22.04.5，4 vCPU，g++ 11.4.0，Release `-O3 -flto`）。同步到 `e63f9b2`
 （含 `bench_spin.hpp` 抽取与 `zrm_bench --spin`）后重编译：**6 个目标 0 error**、15 条 warning
 （12 条是 `segment.hpp` 里 MSVC 专用 `#pragma warning` 被 GCC 忽略，3 条是 lto-wrapper 串行 LTRANS 提示），
-**62 用例 / 2189 检查全过**。matcher 绑核 3，xbench 主线程绑核 1、publisher 绑核 2。
+**62 用例 / 2189 检查全过**。matcher 绑核 3，xbench 主线程绑核 1、distributor 绑核 2。
 
 | 基准 | p50 | p99 | p99.9 | max | 吞吐 |
 |---|---|---|---|---|---|

@@ -35,7 +35,7 @@
             "preLaunchTask": "cmake: build (Release)"
         },
         {
-            // 三个角色分三个调试会话：先启 matcher，再 publisher，最后 gateway。
+            // 三个角色分三个调试会话：先启 matcher，再 distributor，最后 sequencer。
             "name": "Run: matcher (pinned)",
             "type": "cppvsdbg",
             "request": "launch",
@@ -47,22 +47,22 @@
             "preLaunchTask": "cmake: build (Release)"
         },
         {
-            "name": "Run: publisher (dump events)",
+            "name": "Run: distributor (dump events)",
             "type": "cppvsdbg",
             "request": "launch",
             "program": "${workspaceFolder}/build/Release/zrmatch.exe",
-            "args": ["--config", "config/shard0.json", "publisher", "--dump", "events.csv"],
+            "args": ["--config", "config/shard0.json", "distributor", "--dump", "events.csv"],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "stopAtEntry": false,
             "preLaunchTask": "cmake: build (Release)"
         },
         {
-            "name": "Run: gateway (1M orders)",
+            "name": "Run: sequencer (1M orders)",
             "type": "cppvsdbg",
             "request": "launch",
             "program": "${workspaceFolder}/build/Release/zrmatch.exe",
-            "args": ["--config", "config/shard0.json", "gateway", "--count", "1000000", "--cpu", "10"],
+            "args": ["--config", "config/shard0.json", "sequencer", "--count", "1000000", "--cpu", "10"],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "stopAtEntry": false,
