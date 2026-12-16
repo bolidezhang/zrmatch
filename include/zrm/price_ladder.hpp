@@ -16,9 +16,9 @@ namespace zrm {
 
 // 档位：总量 + 侵入式 FIFO 的头尾。16B，四档占一条缓存行。
 struct Level {
-    qty_t  total = 0;
-    slot_t head  = kNoSlot;
-    slot_t tail  = kNoSlot;
+    qty_t  total = 0;         // 本档所有挂单的剩余量之和（与链上节点 qty 之和一致）
+    slot_t head  = kNoSlot;   // 队首（最早挂入，时间优先先成交）；kNoSlot 表示空档
+    slot_t tail  = kNoSlot;   // 队尾（append 追加处）；仅 head != kNoSlot 时有效
 };
 static_assert(sizeof(Level) == 16, "Level must stay 16 bytes");
 
@@ -171,13 +171,18 @@ private:
         return -1;
     }
 
+    // 价格锚：档位下标 i 对应的价格 = base_ + i * tick_，i ∈ [0, nticks_)。
+    // 价格低于 base_、未对齐 tick_ 或超出价格带时，index_of() 返回 -1（拒单）。
     price_t       base_   = 0;
-    price_t       tick_   = 1;
-    Side          side_   = Side::Buy;
-    std::uint32_t nticks_ = 0;
-    std::uint32_t words_  = 0;
-    std::int32_t  best_   = -1;
+    price_t       tick_   = 1;         // 最小变动价位；init 传入 <= 0 时兜底为 1
+    Side          side_   = Side::Buy; // 本梯属于买/卖盘：决定 better() 方向与最优档扫描方向
+    std::uint32_t nticks_ = 0;         // 档位总数，向上取整到 64 的倍数（使位图字数整）
+    std::uint32_t words_  = 0;         // 占用位图字数 = nticks_ / 64；2048 档 → 32 个 uint64
+    std::int32_t  best_   = -1;        // 最优档下标（买：最大非空档；卖：最小非空档）；-1 = 空簿
+    // 档位数组：nticks_ × 16B；init() 冷路径一次性分配并清零，热路径不再分配。
     std::unique_ptr<Level[]>         levels_;
+    // 占用位图：bit i = 1 当且仅当档 i 非空（head != kNoSlot）。
+    // 档由空变非空 set_bit、由非空变空 clear_bit；最优档变空时扫此位图重算 best_。
     std::unique_ptr<std::uint64_t[]> occ_;
 };
 

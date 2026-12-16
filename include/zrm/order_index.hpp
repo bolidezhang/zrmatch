@@ -22,8 +22,8 @@ public:
     static constexpr order_id_t kEmptyId  = 0;  // 订单号 0 在入参校验阶段即被拒绝
 
     struct Entry {
-        order_id_t id   = kEmptyId;
-        slot_t     slot = kNoSlot;
+        order_id_t id   = kEmptyId;  // 订单号；kEmptyId(=0) 表示空槽（订单号 0 在 validate 已被拒）
+        slot_t     slot = kNoSlot;   // 对应的 orders_ 槽位号
     };
     static_assert(sizeof(Entry) == 16, "4 entries per cache line");
 
@@ -121,7 +121,13 @@ private:
         return static_cast<std::uint32_t>((id * 0x9E3779B97F4A7C15ull) >> (64 - kBits));
     }
 
+    // 哈希表本体：Capacity × 16B（默认 2^19 → 8 MiB），每缓存行 4 个 Entry。
+    // 空槽由 id == kEmptyId 标记；删除走回移（backward-shift），表内无墓碑，
+    // 探测链始终连续，find 遇到第一个空槽即可判定"不存在"。
+    // 容量必须是 2 的幂（掩码寻址）；负载因子 ≤ 0.5 由 Shard 的 static_assert 保证。
     std::array<Entry, Capacity> slots_;
+
+    // 已占用槽数（不含空槽；被回移搬过的条目仍只计 1）。insert 在 count_ >= Capacity 时拒绝。
     std::uint32_t count_ = 0;
 };
 

@@ -22,9 +22,9 @@ struct alignas(kCacheLine) OrderNode {
     price_t       price    = 0;   // 8
     qty_t         qty      = 0;   // 16  剩余未成交量
     user_t        user_id  = 0;   // 24  下单席位
-    slot_t        prev     = kNoSlot;  // 28
-    slot_t        next     = kNoSlot;  // 32
-    std::uint32_t level    = 0;   // 36  最高位 = side，其余 31 位 = 档位下标
+    slot_t        prev     = kNoSlot;  // 28  档内 FIFO 前驱槽位；仅挂簿时有效，unlink 复位为 kNoSlot
+    slot_t        next     = kNoSlot;  // 32  档内 FIFO 后继槽位；队尾为 kNoSlot
+    std::uint32_t level    = 0;   // 36  bit31 = side，低 31 位 = 档位下标（撤单凭它 O(1) 定位档位）
     symbol_t      symbol   = 0;   // 40
     std::uint8_t  type     = 0;   // 44  OrderType
     std::uint8_t  pad[19]  = {};  // 45..64
@@ -101,8 +101,18 @@ private:
         }
     }
 
+    // 订单节点存储：槽位号就是数组下标（at(s) 即 orders_[s]）。容量 × 64B（默认 2^18 → 16 MiB）。
+    // 节点只在 alloc() 之后由挂簿路径整体赋值；因下标寻址，槽位号不含地址信息。
+    // 构造时 prewarm() 逐页写触，避免运行期缺页。
     std::array<OrderNode, Capacity> orders_;
+
+    // 空闲槽位栈（LIFO）：有效元素是 free_[0..free_count_-1]，栈顶为 free_[free_count_-1]。
+    // 构造 reset() 逆序填充（free_[i] = Capacity-1-i），首次 alloc 从槽位 0 起递增分配；
+    // 归还的槽位压回栈顶，下次 alloc 立即复用（刚访问过的节点缓存行还热）。
     std::array<slot_t, Capacity>    free_;
+
+    // 空闲槽位数 = 栈深度。0 表示池满：alloc() 返回 kNoSlot（撮合层转 kReasonBookFull）。
+    // 不变量：0 <= free_count_ <= Capacity；只能 free() 由 alloc() 给出且已不在簿上的槽位。
     std::uint32_t free_count_ = Capacity;
 };
 

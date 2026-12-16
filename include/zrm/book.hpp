@@ -60,8 +60,12 @@ public:
     }
 
 private:
+    // 构造时拷入的本产品配置（id / base_price / tick_size / num_ticks / epoch），只读使用；
+    // epoch 参与 trade_id。
     SymbolConfig cfg_{};
+    // 本产品成交序号：从 1 起单调递增，只用于拼 trade_id；reset() 归 1。
     seq_t        trade_seq_ = 1;
+    // 买盘 / 卖盘两个稠密价格梯：各自拥有档位数组、占用位图与最优档缓存。
     Ladder       bids_;
     Ladder       asks_;
 };

@@ -102,11 +102,17 @@ public:
     }
 
 private:
+    // 分片共享的订单池与订单号索引：由 unique_ptr 持有（默认容量下 16 MiB + 8 MiB），
+    // 所有产品的 Matcher 通过裸指针引用；构造时 make_unique，之后不再重分配。
     std::unique_ptr<Pool>    pool_;
     std::unique_ptr<Index>   index_;
+    // 每产品一个簿 + 一个 Matcher，两者下标一一对应（books_[i] ↔ matchers_[i]）。
     std::vector<Book>        books_;
     std::vector<ProductMatcher> matchers_;
-    std::vector<slot_t>      sym_map_;  // 稠密产品下标 -> books_ 下标；kNoSlot 表示不属于本分片
+    // 稠密产品号 → books_ / matchers_ 下标；kNoSlot 表示该产品不属于本分片。
+    // 按最大产品号 + 1 开数组，热路径 O(1) 直接查表（不做哈希）。
+    std::vector<slot_t>      sym_map_;
+    // 本分片累计处理的命令数（process 入口自增；诊断/基准计数，只在撮合线程写）。
     std::uint64_t            commands_ = 0;
 };
 

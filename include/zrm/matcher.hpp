@@ -187,9 +187,10 @@ private:
         return taker == Side::Buy ? maker_px <= limit : maker_px >= limit;
     }
 
-    SymbolBook<Ladder>* book_  = nullptr;
-    Pool*               pool_  = nullptr;
-    Index*              index_ = nullptr;
+    // 以下均为非拥有指针，由 Shard 持有并保证生命周期；init() 时绑定。
+    SymbolBook<Ladder>* book_  = nullptr;  // 本产品订单簿（买 / 卖两个 DenseLadder）
+    Pool*               pool_  = nullptr;  // 分片共享的订单池（槽位分配 / 回收）
+    Index*              index_ = nullptr;  // 分片共享的订单号 → 槽位索引（查重 / 挂单 / 撤单）
 };
 
 }  // namespace zrm
