@@ -518,4 +518,192 @@ int run_demo(const ShardConfig& cfg, const DemoOptions& opt) {
     return 0;
 }
 
+// ---------------------------------------------------------------- master
+
+// 多分片 supervisor（nginx main/worker 模型）：
+//   - 每个分片是一个独立的 matcher 子进程，段名 zrm_<instance>_shard<id>；
+//   - master 只负责拉起、看护、崩溃重启、优雅停机，不碰共享段数据面；
+//   - 子进程用 `--shard <id>` 读同一份集群配置里的第 id 个分片。
+namespace {
+
+// 每个分片的运行状态。
+struct ShardWorker {
+    std::uint32_t shard_id = 0;
+    int           cpu      = -1;
+    proc::Child   child;
+    int           restarts = 0;       // 已重启次数（退避用）
+    bool          alive    = false;
+    std::uint64_t last_start_ms = 0;  // 上次启动时刻（steady_clock 毫秒）
+};
+
+std::uint64_t steady_ms() noexcept {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+// 拉起一个分片的 matcher 子进程。
+bool start_worker(ShardWorker& w, const MasterOptions& opt, std::string& err) {
+    std::vector<std::string> args = {"--config", opt.config_path};
+    if (!opt.instance.empty()) {
+        args.push_back("--instance");
+        args.push_back(opt.instance);
+    }
+    args.push_back("--shard");
+    args.push_back(std::to_string(w.shard_id));
+    args.push_back("matcher");
+    args.push_back("--stats-interval-ms");
+    args.push_back("1000");
+    if (w.cpu >= 0) {
+        args.push_back("--cpu");
+        args.push_back(std::to_string(w.cpu));
+    }
+    if (opt.realtime) {
+        args.push_back("--realtime");
+    }
+    if (opt.yield_spin) {
+        args.push_back("--yield");
+    }
+    if (!proc::spawn_self(args, w.child, err)) {
+        return false;
+    }
+    w.alive = true;
+    w.last_start_ms = steady_ms();
+    return true;
+}
+
+// 向所有分片请求停机：写各段的 ctl.stop（段由 matcher 创建，master 只映射）。
+// 这里不直接碰共享段——由子进程响应 master 的信号（Ctrl+C / SIGTERM）自行退出；
+// 但子进程没有跨进程信号机制，所以由 master 通过段控制块的 stop 字段通知。
+void request_stop_all(const ClusterConfig& cluster, const std::string& instance) {
+    for (const ShardEntry& e : cluster.shards) {
+        Segment seg;
+        std::string err;
+        if (seg.attach(instance, e.cfg, err)) {
+            seg.control().stop.store(1, std::memory_order_release);
+            seg.close();
+        }
+    }
+}
+
+}  // namespace
+
+int run_master(const ClusterConfig& cluster, const MasterOptions& opt) {
+    install_signal_handlers();
+    std::string err;
+
+    // 1) 预检：每个分片的共享段不能已存在（否则 matcher 创建会失败）。
+    //    不做强清理（避免误删他人正在用的段），由用户 `zrmatch clean` 处理。
+    for (const ShardEntry& e : cluster.shards) {
+        Segment probe;
+        if (probe.attach(opt.instance, e.cfg, err)) {
+            probe.close();
+            std::fprintf(stderr,
+                         "zrmatch: master: segment for shard %u already exists "
+                         "(run `zrmatch clean` first)\n",
+                         e.cfg.shard_id);
+            return 2;
+        }
+    }
+
+    // 2) 拉起所有分片。
+    std::vector<ShardWorker> workers;
+    workers.reserve(cluster.shards.size());
+    for (const ShardEntry& e : cluster.shards) {
+        ShardWorker w;
+        w.shard_id = e.cfg.shard_id;
+        w.cpu      = e.cpu;
+        workers.push_back(w);
+    }
+    for (ShardWorker& w : workers) {
+        if (!start_worker(w, opt, err)) {
+            std::fprintf(stderr, "zrmatch: master: spawn shard %u failed: %s\n", w.shard_id,
+                         err.c_str());
+            for (ShardWorker& x : workers) {
+                if (x.alive) {
+                    proc::kill(x.child);
+                    x.alive = false;
+                }
+            }
+            return 2;
+        }
+        if (w.cpu >= 0) {
+            std::printf("master: started shard %u (cpu %d)\n", w.shard_id, w.cpu);
+        } else {
+            std::printf("master: started shard %u (unbound)\n", w.shard_id);
+        }
+    }
+
+    // 3) 看护循环：轮询子进程；意外退出则退避重启（1s/2s/4s... 封顶 30s）。
+    //    收到停止信号 → 请求所有分片停机 → 等排空 → 超时强杀。
+    constexpr std::uint64_t kMaxBackoffMs = 30000;
+    const std::uint64_t run_deadline =
+        opt.run_ms != 0 ? steady_ms() + opt.run_ms : UINT64_MAX;
+    while (g_stop_requested.load(std::memory_order_relaxed) == false &&
+           steady_ms() < run_deadline) {
+        bool any_alive = false;
+        for (ShardWorker& w : workers) {
+            if (!w.alive) {
+                // 退避：距上次启动不足 backoff 就跳过本轮。
+                const std::uint64_t backoff =
+                    std::min<std::uint64_t>(kMaxBackoffMs, 1000ull << std::min(w.restarts, 5));
+                if (steady_ms() - w.last_start_ms < backoff) {
+                    any_alive = true;  // 还在等退避，别退出
+                    continue;
+                }
+                if (start_worker(w, opt, err)) {
+                    ++w.restarts;
+                    std::printf("master: restarted shard %u (attempt %d)\n", w.shard_id,
+                                w.restarts);
+                    any_alive = true;
+                } else {
+                    std::fprintf(stderr, "zrmatch: master: restart shard %u failed: %s\n",
+                                 w.shard_id, err.c_str());
+                    w.last_start_ms = steady_ms();
+                    any_alive = true;
+                }
+                continue;
+            }
+            int code = 0;
+            if (proc::try_wait(w.child, code)) {
+                w.alive = false;
+                std::printf("master: shard %u exited (code=%d)\n", w.shard_id, code);
+            } else {
+                any_alive = true;
+            }
+        }
+        if (!any_alive) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    // 4) 优雅停机：通知所有分片 stop，等排空，超时强杀。
+    std::printf("master: stopping %zu shard(s)\n", workers.size());
+    request_stop_all(cluster, opt.instance);
+    const std::uint64_t deadline = steady_ms() + opt.stop_timeout_ms;
+    for (ShardWorker& w : workers) {
+        if (!w.alive) {
+            continue;
+        }
+        int code = 0;
+        while (steady_ms() < deadline) {
+            if (proc::try_wait(w.child, code)) {
+                w.alive = false;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (w.alive) {
+            std::fprintf(stderr, "zrmatch: master: shard %u did not stop in %u ms, killing\n",
+                         w.shard_id, opt.stop_timeout_ms);
+            proc::kill(w.child);
+            w.alive = false;
+        }
+    }
+    std::printf("master: all shards stopped\n");
+    return 0;
+}
+
 }  // namespace zrm

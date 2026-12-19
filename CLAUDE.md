@@ -44,7 +44,18 @@ CMake 变量 `ZRM_ZRQUEUE_INCLUDE_DIR` / `ZRM_ZRLOG_INCLUDE_DIR` / `ZRM_FMT_INCL
 ./build/Release/zrm_bench 1000000 --products 1000 --ticks 2048 --reps 5    # 内核微基准（纯撮合）
 ./build/Release/zrm_bench 1000000 --products 1000 --ticks 2048 --reps 5 \
     --ring --cpu 12 --cpu2 14                                             # 经 match_in 环的双线程基准
+
+# 多分片（nginx main/worker）：一份集群配置 + 内置 supervisor
+./build/Release/zrmatch --config config/cluster.json master               # 拉起所有分片的 matcher
+./build/Release/zrmatch --config config/cluster.json clean                # 清所有分片的段
+./build/Release/zrmatch --config config/cluster.json --shard 0 sequencer --count 1000  # 向分片 0 发命令
 ```
+
+集群配置（`config/cluster.json`）：`{"instance": "...", "shards": [{"shard_id": 0, "cpu": 12,
+"symbols": [...]}, ...]}`。有 `shards` 即集群，有 `symbols` 即单分片（兼容旧配置）。
+跨分片校验：`shard_id` 唯一、产品号全局唯一、各分片 `[min_id, max_id]` 区间互不重叠。
+`matcher`/`sequencer`/`distributor` 读集群配置时必须带 `--shard <id>`；`clean` 不带则清全部。
+`master` 只做进程管理（拉起、崩溃退避重启、优雅停机），不碰共享段数据面；`--run-ms N` 跑 N 毫秒后自动停。
 
 `--ring` 另跑一组：producer 写 `match_in`、consumer 批量取并撮合，测饱和吞吐与单条 RTT。
 `--cpu` 绑 producer、`--cpu2` 绑 consumer，必须不同物理核。

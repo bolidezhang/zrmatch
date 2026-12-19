@@ -74,6 +74,21 @@ int run_child(int argc, char** argv) {
         opt.count = 20000;
         return zrm::run_sequencer(cfg, opt);
     }
+    if (role == "master") {
+        // --child master <cluster-config> <instance> [run_ms]
+        zrm::ClusterConfig cluster;
+        if (!zrm::load_cluster_config(config, cluster, err)) {
+            std::fprintf(stderr, "child: %s\n", err.c_str());
+            return 1;
+        }
+        zrm::MasterOptions opt;
+        opt.config_path = config;
+        opt.instance = instance;
+        opt.stop_timeout_ms = 5000;
+        opt.run_ms = (argc >= 4) ? static_cast<std::uint32_t>(std::strtoul(argv[3], nullptr, 10))
+                                 : 0;
+        return zrm::run_master(cluster, opt);
+    }
     std::fprintf(stderr, "child: unknown role %s\n", role.c_str());
     return 64;
 }

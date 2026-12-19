@@ -62,6 +62,91 @@ std::string write_config(const std::string& name, const ShardConfig& cfg) {
 
 }  // namespace
 
+// 多分片 supervisor：master 按集群配置拉起 2 个 matcher 分片，运行后优雅停机。
+// 注意：master 用 spawn_self 拉起子进程，所以这里要跑真实的 zrmatch 可执行文件
+// （与 zrm_tests 同目录），而不是测试自身。
+TEST(e2e_master_two_shards) {
+    // 找同目录的 zrmatch 可执行文件。
+    std::string exe = proc::self_path();
+    const std::size_t slash = exe.find_last_of("\\/");
+    const std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
+    const std::string zrmatch = dir + "/zrmatch.exe";
+    std::ifstream probe(zrmatch);
+    if (!probe) {
+        // 测试环境没有 zrmatch 可执行文件：跳过（Windows 构建目录里一定有）。
+        return;
+    }
+    probe.close();
+
+    const std::string instance = "zrm_e2e_master";
+    const std::string cfg_path = "zrm_test_master.json";
+    {
+        std::ofstream out(cfg_path, std::ios::binary | std::ios::trunc);
+        out << R"({
+            "instance": ")" << instance << R"(",
+            "shards": [
+                { "shard_id": 0, "symbols": [
+                    { "id": 1, "base_price": 1000, "tick_size": 1, "num_ticks": 64 },
+                    { "id": 2, "base_price": 2000, "tick_size": 1, "num_ticks": 64 } ] },
+                { "shard_id": 1, "symbols": [
+                    { "id": 3, "base_price": 3000, "tick_size": 1, "num_ticks": 64 },
+                    { "id": 4, "base_price": 4000, "tick_size": 1, "num_ticks": 64 } ] }
+            ]
+        })";
+    }
+    ClusterConfig cluster;
+    std::string err;
+    CHECK(load_cluster_config(cfg_path, cluster, err));
+    CHECK_EQ(cluster.shards.size(), std::size_t{2});
+
+    for (const ShardEntry& e : cluster.shards) {
+        shm::destroy(shm::segment_name(instance, e.cfg.shard_id));
+    }
+
+    // 启动真实 zrmatch master：跑 2 秒后自动优雅停机。
+    proc::Child m;
+    const bool spawned = proc::spawn(
+        zrmatch, {"--config", cfg_path, "master", "--run-ms", "2000",
+                  "--stop-timeout-ms", "5000"},
+        m, err);
+    CHECK(spawned);
+
+    // 等两个分片的段都出现。
+    Segment s0;
+    Segment s1;
+    bool ok0 = false;
+    bool ok1 = false;
+    for (int i = 0; i < 500 && !(ok0 && ok1); ++i) {
+        if (!ok0) {
+            ok0 = s0.attach(instance, cluster.shards[0].cfg, err);
+        }
+        if (!ok1) {
+            ok1 = s1.attach(instance, cluster.shards[1].cfg, err);
+        }
+        if (!(ok0 && ok1)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    CHECK(ok0);
+    CHECK(ok1);
+
+    // 等 master 自动停机（run_ms=2000 + 排空），检查两个分片都进入 stopped。
+    const int mrc = proc::wait(m, 30000);
+    CHECK_EQ(mrc, 0);
+    if (ok0) {
+        CHECK_EQ(s0.control().state.load(), std::uint32_t{kStateStopped});
+        s0.close();
+    }
+    if (ok1) {
+        CHECK_EQ(s1.control().state.load(), std::uint32_t{kStateStopped});
+        s1.close();
+    }
+    for (const ShardEntry& e : cluster.shards) {
+        shm::destroy(shm::segment_name(instance, e.cfg.shard_id));
+    }
+    std::remove(cfg_path.c_str());
+}
+
 TEST(shm_names_and_validation) {
     CHECK(shm::valid_instance("default"));
     CHECK(shm::valid_instance("a-b_C9"));

@@ -46,6 +46,10 @@ void set_self_path(const char* argv0) noexcept {
     g_self_path = (argv0 != nullptr) ? argv0 : "";
 }
 
+const std::string& self_path() noexcept {
+    return g_self_path;
+}
+
 #if defined(_WIN32)
 
 bool spawn(const std::string& exe, const std::vector<std::string>& args, Child& out,
@@ -91,6 +95,21 @@ void kill(Child& c) noexcept {
         CloseHandle(static_cast<HANDLE>(c.handle));
         c.handle = nullptr;
     }
+}
+
+bool try_wait(Child& c, int& exit_code) noexcept {
+    if (c.handle == nullptr) {
+        return false;
+    }
+    if (WaitForSingleObject(static_cast<HANDLE>(c.handle), 0) != WAIT_OBJECT_0) {
+        return false;
+    }
+    DWORD code = 0;
+    const BOOL ok = GetExitCodeProcess(static_cast<HANDLE>(c.handle), &code);
+    CloseHandle(static_cast<HANDLE>(c.handle));
+    c.handle = nullptr;
+    exit_code = ok != 0 ? static_cast<int>(code) : -1;
+    return true;
 }
 
 #else  // POSIX
@@ -154,6 +173,20 @@ void kill(Child& c) noexcept {
         waitpid(static_cast<pid_t>(c.pid), &status, 0);
         c.pid = -1;
     }
+}
+
+bool try_wait(Child& c, int& exit_code) noexcept {
+    if (c.pid < 0) {
+        return false;
+    }
+    int status = 0;
+    const pid_t r = waitpid(static_cast<pid_t>(c.pid), &status, WNOHANG);
+    if (r == static_cast<pid_t>(c.pid)) {
+        c.pid = -1;
+        exit_code = WIFEXITED(status) != 0 ? WEXITSTATUS(status) : -1;
+        return true;
+    }
+    return false;
 }
 
 #endif

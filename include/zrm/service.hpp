@@ -52,6 +52,18 @@ struct DemoOptions {
     bool          realtime      = false;
 };
 
+// master：多分片 supervisor（nginx main/worker 模型）。
+// 每个分片是一个独立的 matcher 进程（共享段 zrm_<instance>_shard<id>），
+// master 只负责拉起、等待、崩溃重启、优雅停机，不碰共享段数据面。
+struct MasterOptions {
+    std::string   config_path;             // 传给子进程的 --config
+    std::string   instance;                // 集群 instance（默认取集群配置里的）
+    std::uint32_t stop_timeout_ms = 30000; // 停机时等子进程排空的超时
+    std::uint32_t run_ms          = 0;     // >0：运行 N 毫秒后自动优雅停机（测试/脚本用）
+    bool          yield_spin      = false;
+    bool          realtime        = false;
+};
+
 int run_matcher(const ShardConfig& cfg, const MatcherOptions& opt);
 int run_sequencer(const ShardConfig& cfg, const SequencerOptions& opt);
 int run_distributor(const ShardConfig& cfg, const DistributorOptions& opt);
@@ -59,5 +71,8 @@ int run_clean(const ShardConfig& cfg, const std::string& instance);
 
 // 一键演示：拉起 matcher 与 distributor 两个子进程，本进程扮演 sequencer 发完命令。
 int run_demo(const ShardConfig& cfg, const DemoOptions& opt);
+
+// 多分片 supervisor：按集群配置为每个分片拉起一个 matcher 进程并看护。
+int run_master(const ClusterConfig& cluster, const MasterOptions& opt);
 
 }  // namespace zrm

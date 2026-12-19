@@ -148,3 +148,135 @@ TEST(config_hash_differs) {
     d.symbols.push_back(s);
     CHECK(config_hash(c) != config_hash(d));
 }
+
+// ---- 集群配置（多分片）----
+
+TEST(cluster_load_basic) {
+    const std::string path = write_temp("cluster", R"({
+        "instance": "prod",
+        "shards": [
+            { "shard_id": 0, "cpu": 12, "symbols": [
+                { "id": 0, "base_price": 10000, "tick_size": 1, "num_ticks": 2048 },
+                { "id": 1, "base_price": 10000, "tick_size": 1, "num_ticks": 2048 } ] },
+            { "shard_id": 1, "cpu": 14, "symbols": [
+                { "id": 2, "base_price": 20000, "tick_size": 5, "num_ticks": 512 } ] }
+        ]
+    })");
+    ClusterConfig c;
+    std::string err;
+    CHECK(load_cluster_config(path, c, err));
+    CHECK_EQ(c.instance, std::string{"prod"});
+    CHECK_EQ(c.shards.size(), std::size_t{2});
+    CHECK_EQ(c.shards[0].cfg.shard_id, 0u);
+    CHECK_EQ(c.shards[0].cpu, 12);
+    CHECK_EQ(c.shards[0].cfg.symbols.size(), std::size_t{2});
+    CHECK_EQ(c.shards[1].cfg.shard_id, 1u);
+    CHECK_EQ(c.shards[1].cpu, 14);
+    CHECK_EQ(c.shards[1].cfg.symbols.size(), std::size_t{1});
+
+    // 按 shard_id 取单个分片配置。
+    ShardConfig s1;
+    CHECK(shard_config_of(c, 1, s1, err));
+    CHECK_EQ(s1.shard_id, 1u);
+    CHECK_EQ(s1.symbols[0].id, 2u);
+    CHECK_EQ(s1.symbols[0].base_price, price_t{20000});
+    CHECK(!shard_config_of(c, 9, s1, err));
+
+    // 默认值：instance 可省略、cpu 可省略。
+    const std::string p2 = write_temp("cluster_def", R"({
+        "shards": [ { "shard_id": 0, "symbols": [
+            { "id": 0, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ] } ]
+    })");
+    ClusterConfig c2;
+    CHECK(load_cluster_config(p2, c2, err));
+    CHECK_EQ(c2.instance, std::string{"default"});
+    CHECK_EQ(c2.shards[0].cpu, -1);
+    std::remove(path.c_str());
+    std::remove(p2.c_str());
+}
+
+TEST(cluster_rejects_overlapping_ranges) {
+    std::string err;
+    // 分片 0: [0, 5]，分片 1: [5, 9] —— 产品号 5 重复且区间重叠。
+    const std::string path = write_temp("cluster_overlap", R"({
+        "shards": [
+            { "shard_id": 0, "symbols": [
+                { "id": 0, "base_price": 100, "tick_size": 1, "num_ticks": 64 },
+                { "id": 5, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ] },
+            { "shard_id": 1, "symbols": [
+                { "id": 5, "base_price": 100, "tick_size": 1, "num_ticks": 64 },
+                { "id": 9, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ] }
+        ]
+    })");
+    ClusterConfig c;
+    CHECK(!load_cluster_config(path, c, err));
+    CHECK(err.find("more than one shard") != std::string::npos ||
+          err.find("overlaps") != std::string::npos);
+
+    // 区间重叠但产品号不重复：分片 0 有 1、3；分片 1 有 2、4 —— 区间 [1,3] 与 [2,4] 重叠。
+    const std::string path2 = write_temp("cluster_overlap2", R"({
+        "shards": [
+            { "shard_id": 0, "symbols": [
+                { "id": 1, "base_price": 100, "tick_size": 1, "num_ticks": 64 },
+                { "id": 3, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ] },
+            { "shard_id": 1, "symbols": [
+                { "id": 2, "base_price": 100, "tick_size": 1, "num_ticks": 64 },
+                { "id": 4, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ] }
+        ]
+    })");
+    ClusterConfig c2;
+    CHECK(!load_cluster_config(path2, c2, err));
+    CHECK(err.find("overlaps") != std::string::npos);
+    std::remove(path.c_str());
+    std::remove(path2.c_str());
+}
+
+TEST(cluster_rejects_duplicate_shard_and_bad_shapes) {
+    std::string err;
+    const std::string dup = write_temp("cluster_dup", R"({
+        "shards": [
+            { "shard_id": 0, "symbols": [
+                { "id": 0, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ] },
+            { "shard_id": 0, "symbols": [
+                { "id": 1, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ] }
+        ]
+    })");
+    ClusterConfig c;
+    CHECK(!load_cluster_config(dup, c, err));
+    CHECK(err.find("duplicate shard_id") != std::string::npos);
+
+    // 空 shards。
+    const std::string empty = write_temp("cluster_empty", R"({"shards":[]})");
+    CHECK(!load_cluster_config(empty, c, err));
+
+    // 同时有 shards 与 symbols：config_is_cluster 拒绝。
+    const std::string both = write_temp("cluster_both", R"({
+        "shards": [ { "shard_id": 0, "symbols": [
+            { "id": 0, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ] } ],
+        "symbols": []
+    })");
+    bool is_cluster = false;
+    CHECK(!config_is_cluster(both, is_cluster, err));
+    std::remove(dup.c_str());
+    std::remove(empty.c_str());
+    std::remove(both.c_str());
+}
+
+TEST(config_is_cluster_detects_kind) {
+    std::string err;
+    bool is_cluster = false;
+    const std::string single = write_temp("single_kind", R"({
+        "shard_id": 0,
+        "symbols": [ { "id": 0, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ]
+    })");
+    CHECK(config_is_cluster(single, is_cluster, err));
+    CHECK(!is_cluster);
+    const std::string multi = write_temp("multi_kind", R"({
+        "shards": [ { "shard_id": 0, "symbols": [
+            { "id": 0, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ] } ]
+    })");
+    CHECK(config_is_cluster(multi, is_cluster, err));
+    CHECK(is_cluster);
+    std::remove(single.c_str());
+    std::remove(multi.c_str());
+}

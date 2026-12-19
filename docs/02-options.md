@@ -147,6 +147,50 @@
 - 进程生命周期管理、残留段清理、两侧 ABI 一致性。
 - Windows 上共享内存段的大页支持受限（`MEM_LARGE_PAGES` 只用于 `VirtualAlloc` 私有内存，段映射的大页需另行验证）。
 
+### 进程模型与配置（已实现）
+
+采用 **nginx 式 main/worker**：单个集群配置文件 + 同二进制内置 supervisor（`master` 角色）。
+
+```text
+zrmatch --config cluster.json master          ← master：只做进程管理，不碰共享段数据面
+   ├─ zrmatch --config cluster.json --shard 0 matcher   ← worker（段 zrm_<instance>_shard0）
+   └─ zrmatch --config cluster.json --shard 1 matcher   ← worker（段 zrm_<instance>_shard1）
+```
+
+**集群配置**（一份文件描述所有分片，`config.hpp` 的 `ClusterConfig`）：
+
+```json
+{
+  "instance": "prod",
+  "shards": [
+    { "shard_id": 0, "cpu": 12, "symbols": [ { "id": 0, "base_price": 10000, "tick_size": 1, "num_ticks": 2048 } ] },
+    { "shard_id": 1, "cpu": 14, "symbols": [ { "id": 1, "base_price": 10000, "tick_size": 1, "num_ticks": 2048 } ] }
+  ]
+}
+```
+
+- 文件里有 `shards` → 集群；有 `symbols` → 单分片（与之前完全兼容，`load_config` 不变）。
+- `instance` 省略默认 `"default"`；`cpu` 省略默认 -1（不绑核）。
+- 跨分片校验（`validate_cluster`）：`shard_id` 唯一；每个分片内部合法（`validate_config`）；
+  **产品号全局唯一**；各分片的 `[min_id, max_id]` 区间**互不重叠**（按 `lo` 排序后检查相邻）。
+- 单分片角色（`matcher` / `sequencer` / `distributor`）读集群配置时必须带 `--shard <id>`；
+  `clean` 不带 `--shard` 时清理所有分片的段。
+
+**master 职责**（`run_master`，`service.cpp`）：
+
+1. 预检：各分片段已存在则报错退出（提示先 `clean`），不擅自删除。
+2. 为每个分片 spawn 一个 `matcher --shard <id>`，按配置绑核。
+3. 看护循环：`proc::try_wait` 轮询；子进程意外退出则退避重启（1s/2s/4s… 封顶 30s）。
+4. 停机：收到信号（或 `--run-ms` 到期）→ 通过各段 `ctl.stop` 通知分片 → 等排空 → 超时强杀。
+5. 不创建、不碰共享段数据面；段仍由各 matcher 创建。
+
+**为什么是"一份配置 + 内置 supervisor"而不是"每分片一文件 + shell 脚本"**：
+全局约束（产品号全局唯一、区间不重叠）只能在一处校验；supervisor 要管的不只是启动
+（绑核、崩溃重启退避、优雅停机、重载），脚本在 Windows 上不可移植。
+
+**未实现**：配置热重载（`SIGHUP` / `zrmatch ctl reload`）——当前重载是"停 → 起"的短暂空窗；
+零停顿需双缓冲 generation。跨分片路由表（gateway 侧按区间分发）也未实现。
+
 ## 4. 方案四：按产品 Actor + 动态调度
 
 ```text
