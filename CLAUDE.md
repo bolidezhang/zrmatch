@@ -91,6 +91,15 @@ p50 394.6 → 331.5 ns、max 5.8 ms → 69.7 µs。
     --mode latency --id-base 5000000 --cpu 10 # 端到端延迟
 ```
 
+集群配置下 `zrm_xbench` 需要 `--shard <id>` 指定附着哪个分片；`--all-shards`
+对集群配置里的所有分片并发压测（仅吞吐模式，线程不绑核），输出每分片与聚合吞吐：
+
+```bash
+./build/Release/zrmatch --config config/cluster.json master --run-ms 60000 &
+./build/Release/zrm_xbench --config config/cluster.json --shard 1 --count 1000000 --mode latency
+./build/Release/zrm_xbench --config config/cluster.json --all-shards --count 2000000 --reps 3 --warmup-reps 1 --stop
+```
+
 对同一长驻 matcher 重复跑时**必须换 `--id-base`**，否则订单号与簿中残留订单冲突，
 会测出大量 `kReasonDupOrderId`。加 `--stop` 让 matcher 在结束后停机。
 `--reps R` 跑多轮并输出中位数 + `[min, max]`；`--warmup-reps R` 先跑 R 轮不计入统计（消除冷启动）。

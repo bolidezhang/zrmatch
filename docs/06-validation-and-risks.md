@@ -161,6 +161,11 @@ sequencer、matcher、distributor 并行，吞吐由最慢的一环决定，而�
 **注意**：这是 8 产品配置。1000 产品的簿与索引工作集约 160MB，缓存缺失更多，
 跨进程吞吐会低于此值；两者不可混用。
 
+**多分片用法**：集群配置下用 `--shard <id>` 附着单个分片（与 `zrmatch --shard` 语义一致），
+或用 `--all-shards` 并发压测所有分片（仅吞吐模式；每分片一对 sequencer/distributor 线程，
+线程不绑核，输出每分片吞吐与"聚合吞吐 = 总命令数 / 各分片计时窗口的并集时长"）。
+`--all-shards` 模式下 `--cpu` / `--cpu2` 被忽略。
+
 #### 多轮统计与两个已发现的问题
 
 `zrm_xbench` 支持 `--reps R` 与 `--warmup-reps R`；`zrm_bench` 的吞吐行也补了 `[min, max]`。
