@@ -4,8 +4,8 @@
 //
 //   zrm_bench [samples] [--products N] [--ticks N] [--seed S] [--reps R] [--ring]
 //
-// 命令流预先生成；每条命令用 rdtsc 单独计时进直方图。吞吐另跑一轮不逐条计时，
-// 避免 rdtsc 自身的开销（两次，约十几纳秒）算进吞吐。
+// 命令流预先生成；逐条延迟用"序列化的 rdtsc"夹住 process（lfence+rdtsc / rdtscp），
+// 跑完后扣除空测开销（见 tsc_begin / measure_timer_overhead）。吞吐另跑一轮不逐条计时。
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +28,7 @@
 #include "zrm/sink.hpp"
 #include "zrm/types.hpp"
 #include "bench_spin.hpp"
+#include "bench_tsc.hpp"
 
 using namespace zrm;
 
@@ -35,6 +36,9 @@ namespace {
 
 using zrm::bench::SpinMode;
 using zrm::bench::latency_spin;
+using zrm::bench::measure_timer_overhead;
+using zrm::bench::tsc_begin;
+using zrm::bench::tsc_end;
 
 // 基准用的分片：与 DefaultShard 同尺寸（池 2^18、索引 2^19），与生产配置一致。
 // 曾用 2^20/2^21（工作集 4 倍）保证"1000 产品 × 100 万命令
@@ -55,6 +59,7 @@ struct Options {
     bool          realtime = false;  // 高优先级（需权限）
     SpinMode      spin     = SpinMode::Pause;  // 忙等点的空转策略；pause 尾延迟最好
     bool          ring     = false;  // 另跑经过 match_in 环的双线程基准
+    bool          serialized = true; // 逐条计时是否序列化（lfence+rdtsc / rdtscp）
 };
 
 struct Latency {
@@ -119,7 +124,7 @@ Latency summarize(std::vector<std::uint64_t>& lat) {
 
 Latency latency_pass(const ShardConfig& cfg, const std::vector<OrderRequest>& warm,
                      const std::vector<OrderRequest>& timed, std::vector<std::uint64_t>& lat,
-                     SinkCounters& counters) {
+                     SinkCounters& counters, bool serialized, std::uint64_t overhead_ticks) {
     BenchShard shard(cfg);
     std::vector<ExecutionReport> buf(kEventBuf);
     BufferSink sink(buf.data(), buf.size());
@@ -127,10 +132,12 @@ Latency latency_pass(const ShardConfig& cfg, const std::vector<OrderRequest>& wa
 
     lat.resize(timed.size());
     for (std::size_t i = 0; i < timed.size(); ++i) {
-        const std::uint64_t a = TscClock::now();
+        const std::uint64_t a = tsc_begin(serialized);
         shard.process(timed[i], sink);
-        const std::uint64_t b = TscClock::now();
-        lat[i] = b - a;
+        const std::uint64_t b = tsc_end(serialized);
+        // 扣除空测开销；不够扣时记 0（不会发生，除非 overhead 测得离谱）。
+        const std::uint64_t d = b - a;
+        lat[i] = d > overhead_ticks ? d - overhead_ticks : 0;
         sink.clear();
     }
     counters = sink.counters();
@@ -366,6 +373,20 @@ int main(int argc, char** argv) {
             ++i;
         } else if (a == "--ring") {
             opt.ring = true;
+        } else if (a == "--timer") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "zrm_bench: --timer needs serialized|plain\n");
+                return 1;
+            }
+            const std::string s = argv[++i];
+            if (s == "serialized") {
+                opt.serialized = true;
+            } else if (s == "plain") {
+                opt.serialized = false;
+            } else {
+                std::fprintf(stderr, "zrm_bench: --timer must be serialized|plain\n");
+                return 1;
+            }
         } else if (a == "--realtime") {
             opt.realtime = true;
         } else if (a == "--spin") {
@@ -390,7 +411,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "usage: zrm_bench [samples] [--products N] [--ticks N] "
                          "[--seed S] [--reps R] [--cpu N] [--cpu2 N] [--realtime] "
-                         "[--spin yield|pause|nothing] [--ring] [--cpus]\n");
+                         "[--spin yield|pause|nothing] [--timer serialized|plain] "
+                         "[--ring] [--cpus]\n");
             return 1;
         }
     }
@@ -436,11 +458,23 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(warm_n),
                 static_cast<unsigned long long>(opt.seed), opt.reps, spin_name);
 
+    // 空测开销：逐条延迟里的固定计时成本，报告时扣除。
+    const std::uint64_t overhead_ticks = measure_timer_overhead(opt.serialized);
+    const char* timer_name = "plain rdtsc";
+    if (opt.serialized) {
+        timer_name = ZRM_BENCH_SERIALIZED_TSC != 0 ? "serialized (lfence+rdtsc / rdtscp)"
+                                                   : "plain rdtsc (serialized unavailable)";
+    }
+    std::printf("timer: %s, overhead=%.1f ns (%llu ticks) — deducted from per-command latency\n",
+                timer_name, static_cast<double>(overhead_ticks) * TscClock::ns_per_tick(),
+                static_cast<unsigned long long>(overhead_ticks));
+
     std::vector<double> mins, p50s, p90s, p99s, p999s, maxs, tps;
     std::vector<std::uint64_t> lat;
     SinkCounters counters{};
     for (int r = 0; r < opt.reps; ++r) {
-        const Latency l = latency_pass(cfg, warm, timed, lat, counters);
+        const Latency l = latency_pass(cfg, warm, timed, lat, counters, opt.serialized,
+                                       overhead_ticks);
         mins.push_back(l.min);
         p50s.push_back(l.p50);
         p90s.push_back(l.p90);

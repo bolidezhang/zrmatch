@@ -97,3 +97,7 @@ target_link_libraries(zrm_xbench PRIVATE zrm_engine)
 # ---- 回放基准：生成 / 回放中性命令流（--gen / --replay）----
 add_executable(zrm_replay benchmarks/replay_bench.cpp)
 target_link_libraries(zrm_replay PRIVATE zrm_engine)
+
+# ---- 归因微基准：逐个原语计时 + 小/大工作集对比（不依赖硬件计数器权限）----
+add_executable(zrm_micro benchmarks/micro_bench.cpp)
+target_link_libraries(zrm_micro PRIVATE zrm_engine)

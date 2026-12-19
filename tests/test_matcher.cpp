@@ -492,6 +492,92 @@ TEST(reject_unknown_symbol_and_bad_cmd) {
     CHECK_EQ(at(ev, 0).reason, std::uint32_t{kReasonBadCmd});
 }
 
+// sym_map_ 只覆盖 [min_id, max_id]（下标 = symbol - min_id）。以下边界必须正确：
+// 区间内的产品能撮合；区间下方、区间上方、区间内空洞都拒单（不越界访问）。
+TEST(symbol_map_covers_min_to_max_span) {
+    ShardConfig cfg;
+    // 产品号落在高位区间，且中间留空洞：min=1000、max=1002、1001 不存在。
+    for (symbol_t id : {symbol_t{1000}, symbol_t{1002}}) {
+        SymbolConfig s;
+        s.id         = id;
+        s.base_price = 100;
+        s.tick_size  = 1;
+        s.num_ticks  = 64;
+        cfg.symbols.push_back(s);
+    }
+    Fix f{cfg};
+
+    // 区间下界与上界：都能挂簿。
+    CHECK(is_kind(at(f.run(buy(1, 100, 5, OrderType::Limit, symbol_t{1000})), 0),
+                 ReportKind::Accepted));
+    CHECK(is_kind(at(f.run(sell(2, 105, 5, OrderType::Limit, symbol_t{1002})), 0),
+                 ReportKind::Accepted));
+    CHECK_EQ(f.shard().book(symbol_t{1000})->best_bid(), price_t{100});
+    CHECK_EQ(f.shard().book(symbol_t{1002})->best_ask(), price_t{105});
+
+    // 区间内空洞：拒单，而不是误路由到相邻产品。
+    const auto hole = f.run(buy(3, 100, 5, OrderType::Limit, symbol_t{1001}));
+    CHECK_EQ(hole.size(), std::size_t{1});
+    CHECK_EQ(at(hole, 0).reason, std::uint32_t{kReasonUnknownSymbol});
+    CHECK(f.shard().book(symbol_t{1001}) == nullptr);
+
+    // 区间下方（含 min_id - 1 与 0）：下溢成极大值，被一次比较拦住。
+    for (symbol_t sym : {symbol_t{999}, symbol_t{0}}) {
+        const auto ev = f.run(buy(4, 100, 5, OrderType::Limit, sym));
+        CHECK_EQ(ev.size(), std::size_t{1});
+        CHECK_EQ(at(ev, 0).reason, std::uint32_t{kReasonUnknownSymbol});
+    }
+
+    // 区间上方（含 kMaxSymbolId）。
+    for (symbol_t sym : {symbol_t{1003}, kMaxSymbolId}) {
+        const auto ev = f.run(buy(5, 100, 5, OrderType::Limit, sym));
+        CHECK_EQ(ev.size(), std::size_t{1});
+        CHECK_EQ(at(ev, 0).reason, std::uint32_t{kReasonUnknownSymbol});
+    }
+
+    // 上面被拒的订单都没有污染两本真实的簿。
+    CHECK_EQ(f.shard().book(symbol_t{1000})->best_bid(), price_t{100});
+    CHECK_EQ(f.shard().book(symbol_t{1002})->best_ask(), price_t{105});
+}
+
+// 空分片：任何产品都必须拒单（sym_map_ 为空，不能越界）。
+TEST(empty_shard_rejects_every_symbol) {
+    ShardConfig cfg;
+    cfg.shard_id = 0;
+    Fix f{cfg};
+    for (symbol_t sym : {symbol_t{0}, symbol_t{1}, kMaxSymbolId}) {
+        const auto ev = f.run(buy(1, 100, 5, OrderType::Limit, sym));
+        CHECK_EQ(ev.size(), std::size_t{1});
+        CHECK_EQ(at(ev, 0).reason, std::uint32_t{kReasonUnknownSymbol});
+    }
+}
+
+// min_id = 0 时跨度是 max_id + 1（与"从 0 开"等价）；min_id = 0 且 max_id 是
+// 32 位最大值时跨度为 2^32，在 uint32_t 上算会回绕成 0。构造只含两端的配置，
+// 若跨度算错，sym_map_ 会是空表、两个端点都会越界或被拒。
+TEST(symbol_map_span_at_full_32_bit_range) {
+    ShardConfig cfg;
+    for (symbol_t id : {symbol_t{0}, kMaxSymbolId}) {
+        SymbolConfig s;
+        s.id         = id;
+        s.base_price = 100;
+        s.tick_size  = 1;
+        s.num_ticks  = 64;
+        cfg.symbols.push_back(s);
+    }
+    Fix f{cfg};
+    CHECK(is_kind(at(f.run(buy(1, 100, 5, OrderType::Limit, symbol_t{0})), 0),
+                 ReportKind::Accepted));
+    CHECK(is_kind(at(f.run(sell(2, 105, 5, OrderType::Limit, kMaxSymbolId)), 0),
+                 ReportKind::Accepted));
+    CHECK_EQ(f.shard().book(symbol_t{0})->best_bid(), price_t{100});
+    CHECK_EQ(f.shard().book(kMaxSymbolId)->best_ask(), price_t{105});
+
+    const auto mid = f.run(buy(3, 100, 5, OrderType::Limit, symbol_t{12345}));
+    CHECK_EQ(mid.size(), std::size_t{1});
+    CHECK_EQ(at(mid, 0).reason, std::uint32_t{kReasonUnknownSymbol});
+}
+
 TEST(reject_when_pool_is_full) {
     ShardConfig cfg;
     SymbolConfig a;
@@ -563,3 +649,5 @@ TEST(symbols_are_isolated) {
     CHECK_EQ(f.shard().book(kSymB)->best_bid(), price_t{1000});
     CHECK_EQ(f.shard().pool().free_count(), SmallShard::Pool::kCapacity - 2u);
 }
+
+

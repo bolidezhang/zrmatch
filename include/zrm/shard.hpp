@@ -43,19 +43,34 @@ public:
     // 池与索引放在堆上（默认容量下 24 MiB），Shard 对象本身保持很小。
     explicit Shard(const ShardConfig& cfg)
         : pool_(std::make_unique<Pool>()), index_(std::make_unique<Index>()) {
-        symbol_t max_id = 0;
-        for (const SymbolConfig& s : cfg.symbols) {
-            if (s.id > max_id) {
-                max_id = s.id;
+        // sym_map_ 只覆盖 [min_id, max_id] 这一段，跨度 = max_id - min_id + 1。
+        // 产品号稠密（0..N-1）时与"从 0 开到 max_id"等价；产品号落在高位区间时
+        // （如 1000000..1000099）不必为前面的空洞分配内存。
+        if (cfg.symbols.empty()) {
+            min_id_ = 0;  // 表长 0：任何 symbol 都会被拒
+        } else {
+            symbol_t max_id = cfg.symbols.front().id;
+            min_id_ = max_id;
+            for (const SymbolConfig& s : cfg.symbols) {
+                if (s.id < min_id_) {
+                    min_id_ = s.id;
+                }
+                if (s.id > max_id) {
+                    max_id = s.id;
+                }
             }
+            // 在 size_t 上做减法：min_id = 0 且 max_id = 2^32-1 时跨度是 2^32，
+            // 在 uint32_t 上算会回绕成 0。
+            const std::size_t span = static_cast<std::size_t>(max_id) -
+                                     static_cast<std::size_t>(min_id_) + 1;
+            sym_map_.assign(span, kNoSlot);
         }
-        sym_map_.assign(cfg.symbols.empty() ? 0 : static_cast<std::size_t>(max_id) + 1, kNoSlot);
         books_.resize(cfg.symbols.size());
         matchers_.resize(cfg.symbols.size());
         for (std::size_t i = 0; i < cfg.symbols.size(); ++i) {
             books_[i].init(cfg.symbols[i]);
             matchers_[i].init(&books_[i], pool_.get(), index_.get());
-            sym_map_[cfg.symbols[i].id] = static_cast<slot_t>(i);
+            sym_map_[cfg.symbols[i].id - min_id_] = static_cast<slot_t>(i);
         }
     }
 
@@ -66,11 +81,12 @@ public:
     template <ReportSink Sink>
     void process(const OrderRequest& c, Sink& sink) noexcept {
         ++commands_;
-        if (c.symbol >= sym_map_.size() || sym_map_[c.symbol] == kNoSlot) {
+        const slot_t i = slot_of(c.symbol);
+        if (i == kNoSlot) {
             sink.reject(c, kReasonUnknownSymbol);
             return;
         }
-        matchers_[sym_map_[c.symbol]].on_command(c, sink);
+        matchers_[i].on_command(c, sink);
     }
 
     // 清空全部状态（池、索引、各簿、成交序号）。基准的重复轮次用。
@@ -95,13 +111,22 @@ public:
 
     // 测试用：取某产品的簿；不属于本分片时返回 nullptr。
     const Book* book(symbol_t sym) const noexcept {
-        if (sym >= sym_map_.size() || sym_map_[sym] == kNoSlot) {
-            return nullptr;
-        }
-        return &books_[sym_map_[sym]];
+        const slot_t i = slot_of(sym);
+        return i == kNoSlot ? nullptr : &books_[i];
     }
 
 private:
+    // symbol → books_ / matchers_ 下标；不属于本分片（含落在 [min_id_, max_id_] 之外的）
+    // 返回 kNoSlot。减法在 size_t 上做，symbol < min_id_ 时下溢成一个极大值，
+    // 与下界比较一次即可同时排除"低于区间"和"高于区间"两种情况；表内空洞由 kNoSlot 识别。
+    slot_t slot_of(symbol_t sym) const noexcept {
+        const std::size_t off = static_cast<std::size_t>(sym) - static_cast<std::size_t>(min_id_);
+        if (off >= sym_map_.size()) {
+            return kNoSlot;
+        }
+        return sym_map_[off];
+    }
+
     // 分片共享的订单池与订单号索引：由 unique_ptr 持有（默认容量下 16 MiB + 8 MiB），
     // 所有产品的 Matcher 通过裸指针引用；构造时 make_unique，之后不再重分配。
     std::unique_ptr<Pool>    pool_;
@@ -109,9 +134,12 @@ private:
     // 每产品一个簿 + 一个 Matcher，两者下标一一对应（books_[i] ↔ matchers_[i]）。
     std::vector<Book>        books_;
     std::vector<ProductMatcher> matchers_;
-    // 稠密产品号 → books_ / matchers_ 下标；kNoSlot 表示该产品不属于本分片。
-    // 按最大产品号 + 1 开数组，热路径 O(1) 直接查表（不做哈希）。
+    // 产品号 → books_ / matchers_ 下标；kNoSlot 表示该产品不属于本分片。
+    // 只覆盖 [min_id_, max_id_] 这一段，下标 = symbol - min_id_，热路径 O(1) 直接查表
+    // （不做哈希）。长度 = max_id - min_id + 1，而不是 max_id + 1。
     std::vector<slot_t>      sym_map_;
+    // sym_map_ 覆盖区间的下界（cfg.symbols 中最小的产品号）。空分片时为 0、sym_map_ 为空。
+    symbol_t                 min_id_ = 0;
     // 本分片累计处理的命令数（process 入口自增；诊断/基准计数，只在撮合线程写）。
     std::uint64_t            commands_ = 0;
 };

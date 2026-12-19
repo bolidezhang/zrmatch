@@ -247,6 +247,76 @@ TEST(ladder_index_of) {
     CHECK_EQ(lad.num_ticks(), 128u);
 }
 
+// index_of 用定点倒数乘法代替除法，q 可能偏大 1 再靠余数修正。
+// 与"参考实现"（直接用 % 与 /）逐点对拍，覆盖多种 tick 与带内/带外/未对齐的价格。
+TEST(ladder_index_of_matches_reference_division) {
+    OrderPool<16> pool;
+    // tick 取一组有代表性的值：1（免乘法快路径）、2 的幂、质数、接近价格带的大 tick。
+    const price_t ticks[] = {1, 2, 3, 5, 7, 10, 100, 1237, 4096, 100003};
+
+    for (price_t tick : ticks) {
+        for (std::uint32_t nticks : {std::uint32_t{64}, std::uint32_t{100}, std::uint32_t{128}}) {
+            DenseLadder<OrderPool<16>> lad;
+            const price_t base = 1000;
+            lad.init(base, tick, nticks, Side::Buy);
+            const std::uint32_t grid = lad.num_ticks();
+
+            // 参考实现：与改动前的实现逐字相同。
+            auto ref = [&](price_t p) -> std::int32_t {
+                if (p < base) {
+                    return -1;
+                }
+                const price_t diff = p - base;
+                if (diff % tick != 0) {
+                    return -1;
+                }
+                const price_t idx = diff / tick;
+                if (idx >= static_cast<price_t>(grid)) {
+                    return -1;
+                }
+                return static_cast<std::int32_t>(idx);
+            };
+
+            // 带内每个对齐点：必须等于下标。
+            for (std::uint32_t i = 0; i < grid; ++i) {
+                CHECK_EQ(lad.index_of(base + static_cast<price_t>(i) * tick),
+                         static_cast<std::int32_t>(i));
+            }
+            // 带内未对齐点：必须拒单。
+            if (tick > 1) {
+                CHECK_EQ(lad.index_of(base + 1), -1);
+                CHECK_EQ(lad.index_of(base + tick - 1), -1);
+            }
+            // 带外：上沿、下沿、远端。
+            CHECK_EQ(lad.index_of(base - 1), -1);
+            CHECK_EQ(lad.index_of(base + static_cast<price_t>(grid) * tick), -1);
+            CHECK_EQ(lad.index_of(base + static_cast<price_t>(grid + 1) * tick), -1);
+            // 整个价格带逐点对拍（含未对齐），两边必须一致。
+            for (price_t p = base - 3; p <= base + static_cast<price_t>(grid + 2) * tick; ++p) {
+                CHECK_EQ(lad.index_of(p), ref(p));
+            }
+        }
+    }
+}
+
+// 定点倒数的精度边界：diff 接近 2^64 时 inv_ 向上取整带来的误差最大。
+// 用大 base 构造接近 2^62 的 diff，确认修正分支（r < 0）不会误拒对齐的价格。
+TEST(ladder_index_of_near_precision_limit) {
+    OrderPool<16> pool;
+    const price_t base  = (price_t{1} << 61);
+    const price_t tick  = 3;  // ceil(2^64 / 3) 的相对误差最大
+    DenseLadder<OrderPool<16>> lad;
+    lad.init(base, tick, 64, Side::Buy);
+
+    for (std::uint32_t i = 0; i < lad.num_ticks(); ++i) {
+        CHECK_EQ(lad.index_of(base + static_cast<price_t>(i) * tick),
+                 static_cast<std::int32_t>(i));
+    }
+    CHECK_EQ(lad.index_of(base + 1), -1);
+    CHECK_EQ(lad.index_of(base + 2), -1);
+    CHECK_EQ(lad.index_of(base + static_cast<price_t>(lad.num_ticks()) * tick), -1);
+}
+
 TEST(ladder_fifo_and_best) {
     OrderPool<16> pool;
     DenseLadder<OrderPool<16>> lad;

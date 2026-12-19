@@ -14,6 +14,24 @@
 
 namespace zrm {
 
+// 64×64 → 高 64 位（无符号）。x86-64 上用一条 mul；其他平台退回 32 位拆分。
+inline std::uint64_t mulhi64(std::uint64_t a, std::uint64_t b) noexcept {
+#if defined(_MSC_VER) && defined(_M_X64)
+    std::uint64_t hi = 0;
+    _umul128(a, b, &hi);
+    return hi;
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    return static_cast<std::uint64_t>((static_cast<unsigned __int128>(a) * b) >> 64);
+#else
+    const std::uint64_t a_lo = a & 0xFFFFFFFFu, a_hi = a >> 32;
+    const std::uint64_t b_lo = b & 0xFFFFFFFFu, b_hi = b >> 32;
+    const std::uint64_t lo_lo = a_lo * b_lo;
+    const std::uint64_t mid    = a_hi * b_lo + (lo_lo >> 32);
+    const std::uint64_t lo_hi  = a_lo * b_hi + (mid & 0xFFFFFFFFu);
+    return a_hi * b_hi + (mid >> 32) + (lo_hi >> 32);
+#endif
+}
+
 // 档位：总量 + 侵入式 FIFO 的头尾。16B，四档占一条缓存行。
 struct Level {
     qty_t  total = 0;         // 本档所有挂单的剩余量之和（与链上节点 qty 之和一致）
@@ -34,6 +52,11 @@ public:
         side_   = side;
         nticks_ = (std::max<std::uint32_t>(num_ticks, 64) + 63u) / 64u * 64u;
         words_  = nticks_ / 64u;
+        // 价格带上界：最高档的价格相对 base 的差。乘法前用它把 diff 限制在带内。
+        band_max_ = static_cast<std::uint64_t>(nticks_ - 1u) * static_cast<std::uint64_t>(tick_);
+        // 定点倒数：inv_ = ceil(2^64 / tick_)。tick_ == 1 时走免乘法快路径。
+        unit_tick_ = (tick_ == 1);
+        inv_ = unit_tick_ ? 0 : (~std::uint64_t{0} / static_cast<std::uint64_t>(tick_)) + 1u;
         levels_ = std::make_unique<Level[]>(nticks_);
         occ_    = std::make_unique<std::uint64_t[]>(words_);
         reset();
@@ -46,20 +69,43 @@ public:
     }
 
     // 价格 → 档下标；越界或未对齐 tick 返回 -1。
-    // （最简版用除法；docs/03 §5 的定点倒数乘法是后续优化。）
+    //
+    // 无除法：tick_ 在 init() 时换算成 64 位定点倒数 inv_ = ceil(2^64 / tick_)，
+    //     q_est = mulhi64(diff, inv_)        —— 即 floor(diff * inv_ / 2^64)
+    //     r     = diff - q_est * tick_        —— 余数；r == 0 即对齐
+    // 代替 idiv。由 inv_ 向上取整，q_est 只可能等于真实商 q 或 q + 1：
+    // r < 0 说明多算了一格，修正 q = q_est - 1。修正后 0 <= r < tick_，
+    // 所以 r != 0 当且仅当价格未对齐 tick。
+    //
+    // 乘法前先做带内判断：diff > band_max_ 直接拒单，q 因此被限制在 nticks_ 附近，
+    // 后续 q * tick_ 不会溢出。最后的 q >= nticks_ 检查保留作内存安全兜底
+    // （init 直接调用时参数未经 validate_config 校验）。
     std::int32_t index_of(price_t p) const noexcept {
         if (p < base_) {
             return -1;
         }
-        const price_t diff = p - base_;
-        if (diff % tick_ != 0) {
+        const std::uint64_t diff = static_cast<std::uint64_t>(p - base_);
+        if (diff > band_max_) {
             return -1;
         }
-        const price_t idx = diff / tick_;
-        if (idx >= static_cast<price_t>(nticks_)) {
+        std::uint64_t q = diff;
+        if (!unit_tick_) {  // tick == 1 时商就是 diff，免掉乘法
+            q = mulhi64(diff, inv_);
+        }
+        // 无符号回绕是有意为之：q 偏大 1 时 diff - q*tick_ 下溢成一个
+        // 转成 int64 后为小负数的值，语义正确且无 UB。
+        std::int64_t r = static_cast<std::int64_t>(diff - q * static_cast<std::uint64_t>(tick_));
+        if (r < 0) {  // 偏大 1：回退一格，余数同步加回 tick_
+            --q;
+            r += tick_;
+        }
+        if (r != 0) {  // 未对齐 tick
             return -1;
         }
-        return static_cast<std::int32_t>(idx);
+        if (q >= nticks_) {
+            return -1;
+        }
+        return static_cast<std::int32_t>(q);
     }
 
     price_t price_at(std::int32_t i) const noexcept {
@@ -179,6 +225,10 @@ private:
     std::uint32_t nticks_ = 0;         // 档位总数，向上取整到 64 的倍数（使位图字数整）
     std::uint32_t words_  = 0;         // 占用位图字数 = nticks_ / 64；2048 档 → 32 个 uint64
     std::int32_t  best_   = -1;        // 最优档下标（买：最大非空档；卖：最小非空档）；-1 = 空簿
+    // index_of 的无除法换算（见 index_of 注释）。
+    std::uint64_t inv_       = 0;       // ceil(2^64 / tick_)；unit_tick_ 为真时不用
+    std::uint64_t band_max_  = 0;       // 最高档相对 base_ 的差 = (nticks_ - 1) * tick_
+    bool          unit_tick_ = true;    // tick_ == 1：商即 diff，免掉乘法
     // 档位数组：nticks_ × 16B；init() 冷路径一次性分配并清零，热路径不再分配。
     std::unique_ptr<Level[]>         levels_;
     // 占用位图：bit i = 1 当且仅当档 i 非空（head != kNoSlot）。

@@ -51,7 +51,10 @@ public:
 private:
     template <ReportSink Sink>
     void handle_new(const OrderRequest& c, Sink& sink) noexcept {
-        if (!validate(c, sink)) {
+        // 限价 / 保护价单：validate 同时算出价格档下标，挂簿路径直接复用，不重复换算。
+        // 两条梯的 base / tick / nticks 相同，下标与方向无关。
+        std::int32_t li = -1;
+        if (!validate(c, sink, li)) {
             return;
         }
 
@@ -100,12 +103,7 @@ private:
             return;
         }
 
-        // Limit / MarketProtected：余量以 c.price 挂簿。
-        const std::int32_t li = book_->ladder(taker).index_of(c.price);
-        if (li < 0) {
-            sink.reject(c, kReasonBadPrice);
-            return;
-        }
+        // Limit / MarketProtected：余量以 c.price 挂簿。li 由 validate 算出（已确认 >= 0）。
         const slot_t s = pool_->alloc();
         if (s == kNoSlot) {
             sink.reject(c, kReasonBookFull);
@@ -151,8 +149,11 @@ private:
         sink.canceled(c, px, remaining, kReasonNone);
     }
 
+    // 校验新单。通过时 li 给出 c.price 的档下标（限价 / 保护价单），市价单保持 -1。
+    // 价格→档下标只在这里换算一次：挂簿路径复用 li，避免重复的除法。
     template <ReportSink Sink>
-    bool validate(const OrderRequest& c, Sink& sink) noexcept {
+    bool validate(const OrderRequest& c, Sink& sink, std::int32_t& li) noexcept {
+        li = -1;
         if (c.order_id == 0) {
             sink.reject(c, kReasonBadOrderId);
             return false;
@@ -174,10 +175,12 @@ private:
             return false;
         }
         if (c.type != static_cast<std::uint8_t>(OrderType::Market)) {
-            if (c.price <= 0 || book_->ladder(Side::Buy).index_of(c.price) < 0) {
+            const std::int32_t idx = book_->ladder(Side::Buy).index_of(c.price);
+            if (c.price <= 0 || idx < 0) {
                 sink.reject(c, kReasonBadPrice);
                 return false;
             }
+            li = idx;
         }
         return true;
     }
