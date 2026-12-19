@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -52,6 +53,7 @@ void usage() {
         "  --cpu <n>                  pin this thread to logical cpu n (default: unbound)\n"
         "  --realtime                 raise thread priority (needs permission)\n"
         "  --cpus                     list logical cpus and whether each is a P-core\n"
+        "  --log-dir <dir>            directory for zrmatch_<role>.log (default: logs/)\n"
         "\n"
         "matcher:     --stats-interval-ms <n>  --batch <n>\n"
         "sequencer:   --count <n>  --seed <n>  --batch <n>  --ready-wait-ms <n>  --keep-running\n"
@@ -112,7 +114,24 @@ LONG WINAPI unhandled_filter(PEXCEPTION_POINTERS) {
 }
 #endif
 
-void init_logging(const std::string& role) {
+// 日志目录：不存在则创建；创建失败退回当前目录（不让日志目录问题阻断服务）。
+// 返回空串表示写当前目录。
+std::string prepare_log_dir(const std::string& dir) {
+    if (dir.empty() || dir == ".") {
+        return {};
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        std::fprintf(stderr,
+                     "zrmatch: cannot create log dir '%s': %s (logging to current directory)\n",
+                     dir.c_str(), ec.message().c_str());
+        return {};
+    }
+    return dir;
+}
+
+void init_logging(const std::string& role, const std::string& log_dir) {
 #if !defined(_WIN32)
     zrlog::install_crash_handler();
 #else
@@ -121,7 +140,9 @@ void init_logging(const std::string& role) {
     zrlog::Config lc;
     lc.appender = zrlog::AppenderType::RotatingFile;
     // 每个角色一个文件：三个进程同时写同一个滚动文件会互相抢轮转。
-    lc.filename           = "zrmatch_" + role + ".log";
+    const std::string dir = prepare_log_dir(log_dir);
+    lc.filename           = dir.empty() ? ("zrmatch_" + role + ".log")
+                                        : (dir + "/zrmatch_" + role + ".log");
     lc.level              = zrlog::LogLevel::INFO;
     lc.buffer_full_policy = zrlog::BufferFullPolicy::Discard;  // 前端永不阻塞
     ZRLOG_INIT_CONF(lc);
@@ -137,6 +158,7 @@ int main(int argc, char** argv) {
     std::string instance_override;  // --instance 显式给出时覆盖集群配置里的 instance
     std::uint32_t shard_sel = 0;
     bool has_shard = false;
+    std::string log_dir = "logs";  // --log-dir 覆盖；默认写到 logs/
     zrm::MatcherOptions     mopt;
     zrm::SequencerOptions   sopt;
     zrm::DistributorOptions dopt;
@@ -168,6 +190,12 @@ int main(int argc, char** argv) {
                 return 1;
             }
             config_path = v;
+        } else if (a == "--log-dir") {
+            if (!value(v)) {
+                usage();
+                return 1;
+            }
+            log_dir = v;
         } else if (a == "--cpu") {
             int cpu = -1;
             if (!value(v) || !parse_cpu(v, cpu)) {
@@ -309,7 +337,8 @@ int main(int argc, char** argv) {
         master_opt.config_path = config_path;
         // --instance 显式给出时覆盖集群配置里的 instance。
         master_opt.instance = instance_override.empty() ? cluster.instance : instance_override;
-        init_logging(role);
+        master_opt.log_dir  = log_dir;
+        init_logging(role, log_dir);
         rc = zrm::run_master(cluster, master_opt);
         ZRLOG_FINI();
         return rc;
@@ -327,7 +356,7 @@ int main(int argc, char** argv) {
             demo_opt.instance = cluster.instance;
         }
         if (role == "clean") {
-            init_logging(role);
+            init_logging(role, log_dir);
             int r = 0;
             if (has_shard) {
                 // 指定了 --shard：只清该分片。
@@ -367,8 +396,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    init_logging(role);
+    init_logging(role, log_dir);
     demo_opt.config_path = config_path;
+    demo_opt.log_dir     = log_dir;
 
     if (role == "matcher") {
         rc = zrm::run_matcher(cfg, mopt);

@@ -43,6 +43,7 @@ struct DistributorOptions {
 struct DemoOptions {
     std::string   config_path;            // 传给子进程的 --config
     std::string   instance      = "default";
+    std::string   log_dir;                // 非空：转交给子进程的 --log-dir
     std::string   dump_file;              // 非空：转交给 distributor 子进程
     std::uint64_t count         = 1000000;
     std::uint64_t seed          = 1;
@@ -58,6 +59,7 @@ struct DemoOptions {
 struct MasterOptions {
     std::string   config_path;             // 传给子进程的 --config
     std::string   instance;                // 集群 instance（默认取集群配置里的）
+    std::string   log_dir;                 // 非空：转交给子进程的 --log-dir
     std::uint32_t stop_timeout_ms = 30000; // 停机时等子进程排空的超时
     std::uint32_t run_ms          = 0;     // >0：运行 N 毫秒后自动优雅停机（测试/脚本用）
     bool          yield_spin      = false;

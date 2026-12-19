@@ -451,7 +451,12 @@ int run_demo(const ShardConfig& cfg, const DemoOptions& opt) {
     proc::Child matcher;
     proc::Child distributor;
     const std::vector<std::string> base = {"--config", opt.config_path, "--instance", opt.instance};
-    std::vector<std::string> args = base;
+    std::vector<std::string> base_all = base;
+    if (!opt.log_dir.empty()) {
+        base_all.push_back("--log-dir");
+        base_all.push_back(opt.log_dir);
+    }
+    std::vector<std::string> args = base_all;
     args.push_back("matcher");
     args.push_back("--stats-interval-ms");
     args.push_back("1000");
@@ -466,7 +471,7 @@ int run_demo(const ShardConfig& cfg, const DemoOptions& opt) {
         std::fprintf(stderr, "zrmatch: spawn matcher failed: %s\n", err.c_str());
         return 2;
     }
-    args = base;
+    args = base_all;
     args.push_back("distributor");
     args.push_back("--timeout-ms");
     args.push_back("30000");
@@ -487,8 +492,7 @@ int run_demo(const ShardConfig& cfg, const DemoOptions& opt) {
     SequencerOptions gopt;
     gopt.instance = opt.instance;
     gopt.count    = opt.count;
-    gopt.seed     = opt.seed;
-    // sequencer 与 matcher 会互相自旋等待对方推进环；绑到同一个核会互相饿死。
+    gopt.seed     = opt.seed;    // sequencer 与 matcher 会互相自旋等待对方推进环；绑到同一个核会互相饿死。
     // 因此 sequencer 默认不绑，只有显式给出 --sequencer-cpu 才绑，且校验不与 matcher 冲突。
     if (opt.sequencer_cpu >= 0) {
         if (opt.sequencer_cpu == opt.matcher_cpu) {
@@ -551,6 +555,10 @@ bool start_worker(ShardWorker& w, const MasterOptions& opt, std::string& err) {
     if (!opt.instance.empty()) {
         args.push_back("--instance");
         args.push_back(opt.instance);
+    }
+    if (!opt.log_dir.empty()) {
+        args.push_back("--log-dir");
+        args.push_back(opt.log_dir);
     }
     args.push_back("--shard");
     args.push_back(std::to_string(w.shard_id));

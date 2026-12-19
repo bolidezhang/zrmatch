@@ -84,6 +84,7 @@ CMake 目标：`zrmatch`（服务）、`zrm_tests`、`zrm_bench`、`zrm_xbench`�
 - **绑核与优先级**：`--cpu N` 绑本线程、`--realtime` 提优先级、`--cpus` 列逻辑核与 P/E 分类；
   `demo` 用 `--matcher-cpu` / `--distributor-cpu` / `--sequencer-cpu`（sequencer 不得与 matcher 同核）。
 - 其他选项：`--instance <name>`（覆盖集群 `instance`）、`--yield`（空转用 yield 代替 pause）、
+  `--log-dir <dir>`（日志目录，默认 `logs/`，不存在则创建；demo/master 透传给子进程）、
   `--stats-interval-ms`、`--batch`、`--seed`、`--ready-wait-ms`、`--keep-running`、`--dump`、
   `--timeout-ms`、`--stop-timeout-ms`、`--run-ms`。
 
