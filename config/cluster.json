@@ -1,10 +1,10 @@
 {
   "instance": "cluster",
   "shards": [
-    { "shard_id": 1, "symbols": [
+    { "shard_id": 1, "cpu": 12, "symbols": [
       { "id": 11, "base_price": 10000, "tick_size": 1, "num_ticks": 2048 },
       { "id": 12, "base_price": 10000, "tick_size": 1, "num_ticks": 2048 } ] },
-    { "shard_id": 2, "symbols": [
+    { "shard_id": 2, "cpu": 14, "symbols": [
       { "id":21, "base_price": 20000, "tick_size": 5, "num_ticks": 512 } ] }
   ]
 }
