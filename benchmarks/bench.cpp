@@ -1,8 +1,11 @@
 // 内核微基准：默认直接调用 Shard::process，测纯撮合耗时（不含环、线程、进程）。
-// 加 --ring 时另跑一组双线程环基准：producer 写 match_in，consumer 批量取并撮合，
-// 把环的跨核传递、批量取、提交都算进去。
+// 加 --ring 时另跑一组环基准：命令经 match_in 进撮合，事件经 RingSink 写 match_out
+// 再由消费端读出（与 zrm_xbench 的端到端口径一致）：
+//   吞吐 —— 3 线程：producer 写 match_in、consumer 批量取并撮合、distributor 排空 match_out；
+//   RTT  —— 2 线程：producer 写完一条后兼作 distributor，等这条命令的终态回报被消费再收尾。
 //
 //   zrm_bench [samples] [--products N] [--ticks N] [--seed S] [--reps R] [--ring]
+//             [--cpu N] [--cpu2 N] [--cpu3 N] [--realtime] [--spin yield|pause|nothing]
 //
 // 命令流预先生成；逐条延迟用"序列化的 rdtsc"夹住 process（lfence+rdtsc / rdtscp），
 // 跑完后扣除空测开销（见 tsc_begin / measure_timer_overhead）。吞吐另跑一轮不逐条计时。
@@ -23,6 +26,7 @@
 #include "zrm/cpu.hpp"
 #include "zrm/demo_gen.hpp"
 #include "zrm/messages.hpp"
+#include "zrm/ring_sink.hpp"
 #include "zrm/rings.hpp"
 #include "zrm/shard.hpp"
 #include "zrm/sink.hpp"
@@ -56,6 +60,7 @@ struct Options {
     int           reps     = 5;
     int           cpu      = -1;     // 绑定的逻辑核；-1 不绑
     int           cpu2     = -1;     // 环基准里 consumer 的核；-1 不绑
+    int           cpu3     = -1;     // 环吞吐里 distributor 的核；-1 不绑
     bool          realtime = false;  // 高优先级（需权限）
     SpinMode      spin     = SpinMode::Pause;  // 忙等点的空转策略；pause 尾延迟最好
     bool          ring     = false;  // 另跑经过 match_in 环的双线程基准
@@ -164,28 +169,49 @@ double throughput_pass(const ShardConfig& cfg, const std::vector<OrderRequest>& 
 // ---------------------------------------------------------------- 环基准
 //
 // 与内核基准的区别：命令先经 match_in（SpscRingBuffer）跨线程传递，consumer 批量
-// 取出后撮合。这样把环的 push/front_bulk/pop_bulk、跨核缓存行传递、批提交都算进去。
+// 取出后撮合，事件经 RingSink 写进 match_out（alloc_bulk/commit），再由消费端读出。
+// 这样把两个环的 push/front_bulk/pop_bulk、跨核缓存行传递、批提交都算进去，
+// 计时口径与 zrm_xbench 的端到端一致。
 //
-// 两个线程用自旋握手同步，不 sleep：sleep 会让测出的数字混入调度延迟。
-// consumer 用 BufferSink（不写 match_out），避免出口环满造成背压掩盖入环开销；
-// 出口环的单独开销由三进程 demo 覆盖。
+// 线程间用自旋握手同步，不 sleep：sleep 会让测出的数字混入调度延迟。
 
-// 饱和吞吐：producer 尽力 push，consumer 批量取并撮合，直到送完全部命令。
+// 终态回报：非 Fill。Fill 只是成交明细，终态才是这条命令处理完毕。
+bool is_terminal(const ExecutionReport& e) noexcept {
+    return e.kind != static_cast<std::uint8_t>(ReportKind::Fill);
+}
+
+// RingSink 的 Spin 是编译期策略；基准的 --spin 是运行期选项，这里桥接一下。
+struct ModeSpin {
+    static SpinMode mode;
+    static void hint() noexcept {
+        latency_spin(mode);
+    }
+};
+SpinMode ModeSpin::mode = SpinMode::Pause;
+
+// 饱和吞吐：producer 尽力 push match_in，consumer 批量取并撮合、经 RingSink 写
+// match_out，distributor 线程持续排空 match_out 并统计终态回报，直到全部到齐。
 double ring_throughput(const ShardConfig& cfg, const std::vector<OrderRequest>& warm,
                        const std::vector<OrderRequest>& timed, std::uint32_t batch,
-                       int consumer_cpu, bool realtime, SpinMode spin) {
+                       int consumer_cpu, int dist_cpu, bool realtime, SpinMode spin,
+                       std::uint64_t& stalls_out, std::uint64_t& dropped_out) {
     auto in = std::make_unique<MatchIn>();
+    auto out = std::make_unique<MatchOut>();
     BenchShard shard(cfg);
     std::vector<ExecutionReport> buf(kEventBuf);
-    BufferSink sink(buf.data(), buf.size());
-    warm_up(shard, sink, warm);
+    BufferSink warm_sink(buf.data(), buf.size());
+    warm_up(shard, warm_sink, warm);
 
-    std::atomic<std::uint64_t> consumed{0};
+    ModeSpin::mode = spin;
+
     std::atomic<int> ready{0};
     std::atomic<int> go{0};
     std::atomic<std::uint64_t> t0{0};
     std::atomic<std::uint64_t> t1{0};
+    std::atomic<std::uint64_t> stalls{0};
+    std::atomic<std::uint64_t> dropped{0};
 
+    // consumer：match_in -> process -> RingSink(match_out)
     std::thread consumer([&] {
         std::string err;
         if (consumer_cpu >= 0) {
@@ -194,33 +220,63 @@ double ring_throughput(const ShardConfig& cfg, const std::vector<OrderRequest>& 
         if (realtime) {
             affinity::set_realtime_priority(err);
         }
+        RingSink<MatchOut, ModeSpin> sink(*out, StopToken{});
         ready.fetch_add(1, std::memory_order_release);
         while (go.load(std::memory_order_acquire) == 0) {
             latency_spin(spin);
         }
-        for (;;) {
+        std::uint64_t seen = 0;
+        while (seen < timed.size()) {
             std::size_t n = 0;
             const OrderRequest* b = in->front_bulk(batch, n);
             if (n != 0) {
                 for (std::size_t i = 0; i < n; ++i) {
                     shard.process(b[i], sink);
                 }
-                sink.clear();
+                sink.flush();
                 in->pop_bulk(n);
-                consumed.fetch_add(n, std::memory_order_relaxed);
+                seen += n;
                 continue;
             }
-            // 空环：producer 已声明发完则退出。
-            if (consumed.load(std::memory_order_relaxed) >= timed.size()) {
-                break;
-            }
             latency_spin(spin);
+        }
+        stalls.store(sink.stalls(), std::memory_order_relaxed);
+        dropped.store(sink.dropped(), std::memory_order_relaxed);
+    });
+
+    // distributor：排空 match_out，数终态回报。
+    std::thread dist([&] {
+        std::string err;
+        if (dist_cpu >= 0) {
+            affinity::pin_current_thread(dist_cpu, err);
+        }
+        if (realtime) {
+            affinity::set_realtime_priority(err);
+        }
+        ready.fetch_add(1, std::memory_order_release);
+        while (go.load(std::memory_order_acquire) == 0) {
+            latency_spin(spin);
+        }
+        std::uint64_t terminals = 0;
+        while (terminals < timed.size()) {
+            std::size_t n = 0;
+            const ExecutionReport* b = out->front_bulk(batch, n);
+            if (n == 0) {
+                latency_spin(spin);
+                continue;
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                if (is_terminal(b[i])) {
+                    ++terminals;
+                }
+            }
+            out->pop_bulk(n);
         }
         t1.store(TscClock::now(), std::memory_order_release);
     });
 
     ready.fetch_add(1, std::memory_order_release);
-    while (ready.load(std::memory_order_acquire) < 2) {
+    while (ready.load(std::memory_order_acquire) < 3) {
         latency_spin(spin);
     }
     t0.store(TscClock::now(), std::memory_order_relaxed);
@@ -231,11 +287,14 @@ double ring_throughput(const ShardConfig& cfg, const std::vector<OrderRequest>& 
             latency_spin(spin);
         }
     }
-    // 等 consumer 把最后一批处理完并记录结束时间。
+    // 等 distributor 收齐全部终态回报并记录结束时间。
     while (t1.load(std::memory_order_acquire) == 0) {
         latency_spin(spin);
     }
     consumer.join();
+    dist.join();
+    stalls_out = stalls.load(std::memory_order_relaxed);
+    dropped_out = dropped.load(std::memory_order_relaxed);
 
     const std::uint64_t a = t0.load(std::memory_order_relaxed);
     const std::uint64_t b = t1.load(std::memory_order_relaxed);
@@ -243,25 +302,25 @@ double ring_throughput(const ShardConfig& cfg, const std::vector<OrderRequest>& 
     return ns > 0.0 ? static_cast<double>(timed.size()) * 1.0e3 / ns : 0.0;
 }
 
-// 单条入环 → 撮合完成的往返延迟（非饱和）。producer 每写一条，等 consumer 处理完
-// 这一条再写下一条，测的是"一条命令穿过环并完成撮合"的端到端耗时。
-// 入环时刻由 producer 在 push 之前用 rdtsc 打进 ts_in，consumer 处理完用 rdtsc 收尾；
+// 单条往返延迟（非饱和）：producer 写一条 match_in，consumer 撮合后经 RingSink 写
+// match_out 并提交；producer 兼作 distributor，等到这条命令的终态回报被消费再收尾。
+// 计时口径与 zrm_xbench --mode latency 一致：入环前打 ts_in → 撮合 → 出口环可见。
 // 两个 rdtsc 在同一台机器上，差值即往返 tick 数。
 Latency ring_latency(const ShardConfig& cfg, const std::vector<OrderRequest>& warm,
                      const std::vector<OrderRequest>& timed, int consumer_cpu, bool realtime,
                      SpinMode spin, std::vector<std::uint64_t>& lat) {
     auto in = std::make_unique<MatchIn>();
+    auto out = std::make_unique<MatchOut>();
     BenchShard shard(cfg);
     std::vector<ExecutionReport> buf(kEventBuf);
-    BufferSink sink(buf.data(), buf.size());
-    warm_up(shard, sink, warm);
+    BufferSink warm_sink(buf.data(), buf.size());
+    warm_up(shard, warm_sink, warm);
 
-    // done 为 consumer 已处理完的命令数；producer 写完第 i 条后等 done > i。
-    std::atomic<std::uint64_t> done{0};
+    ModeSpin::mode = spin;
+
     std::atomic<int> ready{0};
     std::atomic<int> go{0};
 
-    // 必须在 consumer 启动前预留：consumer 会 push_back 进 lat。
     lat.clear();
     lat.reserve(timed.size());
 
@@ -273,6 +332,7 @@ Latency ring_latency(const ShardConfig& cfg, const std::vector<OrderRequest>& wa
         if (realtime) {
             affinity::set_realtime_priority(err);
         }
+        RingSink<MatchOut, ModeSpin> sink(*out, StopToken{});
         ready.fetch_add(1, std::memory_order_release);
         while (go.load(std::memory_order_acquire) == 0) {
             latency_spin(spin);
@@ -287,13 +347,10 @@ Latency ring_latency(const ShardConfig& cfg, const std::vector<OrderRequest>& wa
             }
             for (std::size_t i = 0; i < n; ++i) {
                 shard.process(b[i], sink);
-                sink.clear();
-                // 记录处理完成时刻，供 producer 计算往返。
-                lat.push_back(TscClock::now() - b[i].ts_in);
             }
+            sink.flush();
             in->pop_bulk(n);
             seen += n;
-            done.store(seen, std::memory_order_release);
         }
     });
 
@@ -303,14 +360,33 @@ Latency ring_latency(const ShardConfig& cfg, const std::vector<OrderRequest>& wa
     }
     go.store(1, std::memory_order_release);
 
+    // producer = sequencer + distributor：push 一条，等它的终态回报从 match_out 读出。
     for (std::size_t i = 0; i < timed.size(); ++i) {
         OrderRequest c = timed[i];
-        c.ts_in = TscClock::now();  // producer 打点：入环前
+        c.ts_in = TscClock::now();  // 入环前打点
         while (!in->try_push_value(c)) {
             latency_spin(spin);
         }
-        while (done.load(std::memory_order_acquire) <= i) {
-            latency_spin(spin);
+        for (;;) {
+            std::size_t n = 0;
+            const ExecutionReport* b = out->front_bulk(64, n);
+            if (n == 0) {
+                latency_spin(spin);
+                continue;
+            }
+            bool done = false;
+            for (std::size_t k = 0; k < n; ++k) {
+                if (is_terminal(b[k]) && b[k].order_id == c.order_id) {
+                    const std::uint64_t now = TscClock::now();
+                    const std::uint64_t stamp = TscClock::reconstruct(b[k].ts_in, now);
+                    lat.push_back(now - stamp);
+                    done = true;
+                }
+            }
+            out->pop_bulk(n);
+            if (done) {
+                break;
+            }
         }
     }
     consumer.join();
@@ -371,6 +447,9 @@ int main(int argc, char** argv) {
         } else if (a == "--cpu2" && has_value && v <= 1024) {
             opt.cpu2 = static_cast<int>(v);
             ++i;
+        } else if (a == "--cpu3" && has_value && v <= 1024) {
+            opt.cpu3 = static_cast<int>(v);
+            ++i;
         } else if (a == "--ring") {
             opt.ring = true;
         } else if (a == "--timer") {
@@ -410,7 +489,7 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: zrm_bench [samples] [--products N] [--ticks N] "
-                         "[--seed S] [--reps R] [--cpu N] [--cpu2 N] [--realtime] "
+                         "[--seed S] [--reps R] [--cpu N] [--cpu2 N] [--cpu3 N] [--realtime] "
                          "[--spin yield|pause|nothing] [--timer serialized|plain] "
                          "[--ring] [--cpus]\n");
             return 1;
@@ -502,8 +581,15 @@ int main(int argc, char** argv) {
         std::vector<double> rtps;
         std::vector<std::uint64_t> rlat;
         std::vector<double> rmins, rp50s, rp90s, rp99s, rp999s, rmaxs;
+        std::uint64_t last_stalls = 0;
+        std::uint64_t last_dropped = 0;
         for (int r = 0; r < opt.reps; ++r) {
-            rtps.push_back(ring_throughput(cfg, warm, timed, 64, opt.cpu2, opt.realtime, opt.spin));
+            std::uint64_t st = 0;
+            std::uint64_t dr = 0;
+            rtps.push_back(ring_throughput(cfg, warm, timed, 64, opt.cpu2, opt.cpu3,
+                                           opt.realtime, opt.spin, st, dr));
+            last_stalls = st;
+            last_dropped = dr;
             const Latency l =
                 ring_latency(cfg, warm, timed, opt.cpu2, opt.realtime, opt.spin, rlat);
             rmins.push_back(l.min);
@@ -513,13 +599,15 @@ int main(int argc, char** argv) {
             rp999s.push_back(l.p999);
             rmaxs.push_back(l.max);
         }
-        std::printf("\n=== ring (via match_in SpscRingBuffer, 2 threads) ===\n");
+        std::printf("\n=== ring (match_in -> match -> match_out, 3 threads; RTT 2 threads) ===\n");
         const MinMax rtps_mm = minmax(rtps);
         std::printf("throughput  (median of %d reps, batch=64): %.2f M cmd/s  "
-                    "[min %.2f, max %.2f]\n",
-                    opt.reps, median(rtps), rtps_mm.min, rtps_mm.max);
-        std::printf("rtt ns      (median of %d reps, 1 cmd at a time): min=%.1f p50=%.1f "
-                    "p90=%.1f p99=%.1f p99.9=%.1f max=%.1f\n",
+                    "[min %.2f, max %.2f]  stalls=%llu dropped=%llu\n",
+                    opt.reps, median(rtps), rtps_mm.min, rtps_mm.max,
+                    static_cast<unsigned long long>(last_stalls),
+                    static_cast<unsigned long long>(last_dropped));
+        std::printf("rtt ns      (median of %d reps, 1 cmd at a time, incl. match_out): "
+                    "min=%.1f p50=%.1f p90=%.1f p99=%.1f p99.9=%.1f max=%.1f\n",
                     opt.reps, minmax(rmins).min, median(rp50s), median(rp90s), median(rp99s),
                     median(rp999s), minmax(rmaxs).max);
     }

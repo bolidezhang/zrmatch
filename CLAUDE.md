@@ -57,8 +57,11 @@ CMake 变量 `ZRM_ZRQUEUE_INCLUDE_DIR` / `ZRM_ZRLOG_INCLUDE_DIR` / `ZRM_FMT_INCL
 `matcher`/`sequencer`/`distributor` 读集群配置时必须带 `--shard <id>`；`clean` 不带则清全部。
 `master` 只做进程管理（拉起、崩溃退避重启、优雅停机），不碰共享段数据面；`--run-ms N` 跑 N 毫秒后自动停。
 
-`--ring` 另跑一组：producer 写 `match_in`、consumer 批量取并撮合，测饱和吞吐与单条 RTT。
-`--cpu` 绑 producer、`--cpu2` 绑 consumer，必须不同物理核。
+`--ring` 另跑一组：producer 写 `match_in`、consumer 批量取并撮合、事件经 `RingSink`
+写 `match_out`、distributor 排空（吞吐 3 线程；RTT 2 线程由 producer 兼作 distributor
+等终态回报被消费），测饱和吞吐与单条 RTT，口径与 `zrm_xbench` 端到端一致。
+`--cpu` 绑 producer、`--cpu2` 绑 consumer、`--cpu3` 绑 distributor（吞吐）。
+`--cpu` 绑 producer、`--cpu2` 绑 consumer、`--cpu3` 绑 distributor（吞吐），必须不同物理核。
 
 `--spin yield|pause|nothing`（默认 `pause`）控制所有忙等点的空转策略；`zrm_bench` 与 `zrm_xbench`
 共用 `benchmarks/bench_spin.hpp` 里的同一份 `SpinMode` / `latency_spin` / `parse_spin` / `spin_name`。

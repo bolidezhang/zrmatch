@@ -12,16 +12,19 @@
 
 ### 1.1.1 环基准（`--ring`）
 
-内核基准绕过 `match_in` 环，测的只是撮合本身。加 `--ring` 另跑一组双线程基准，
-把环的跨核传递算进去：
+内核基准绕过 `match_in` 环，测的只是撮合本身。加 `--ring` 另跑一组环基准，
+把**两个环**的跨核传递都算进去（与 `zrm_xbench` 的端到端口径一致）：
 
-- **饱和吞吐**：producer 尽力 `try_push_value`，consumer 批量 `front_bulk(64)` 取出撮合。
-  consumer 用 `BufferSink`（不写 `match_out`），避免出口环满的背压掩盖入环开销。
-- **单条 RTT**：producer 写一条、等 consumer 处理完再写下一条（非饱和）。
-  入环前在 producer 侧用 `rdtsc` 打 `ts_in`，consumer 撮合完再取一次 `rdtsc`，差值为往返。
-- 两个线程自旋握手，不用 sleep——sleep 会把调度延迟混进数字。
-- `--cpu N` 绑 producer、`--cpu2 N` 绑 consumer；**必须绑不同物理核**，
-  否则两个自旋线程互抢，数字失真。
+- **饱和吞吐**：3 线程。producer 尽力 `try_push_value` 写 `match_in`；consumer 批量
+  `front_bulk(64)` 取出撮合，事件经 `RingSink`（`alloc_bulk` 预留 64 槽 → 就地写 →
+  `commit`）写进 `match_out`；distributor 线程持续排空 `match_out` 并数终态回报，
+  直到终态回报数 == 命令数。输出附 `stalls` / `dropped`（环满背压与停机丢弃）。
+- **单条 RTT**：2 线程。producer 写完一条后兼作 distributor，等这条命令的终态回报
+  被消费再收尾。入环前 producer 打 `ts_in`，消费端读到回报后 `now()` 收尾，
+  差值为"入环 → 撮合 → 出环可见"的往返。
+- 线程间自旋握手，不用 sleep——sleep 会把调度延迟混进数字。
+- `--cpu N` 绑 producer、`--cpu2 N` 绑 consumer、`--cpu3 N` 绑 distributor（仅吞吐）；
+  **必须绑不同物理核**，否则自旋线程互抢，数字失真。
 
 ### 1.2 端到端基准
 
@@ -125,8 +128,14 @@ Windows 无原生隔离核，只能靠亲和性 + 优先级近似。
 - 环基准的 p99.9 仍超 1µs，因为**没有隔离核**：中断、其他进程仍会打断自旋线程。
   要进 1µs 以内需要 Linux `isolcpus` + 中断迁移，Windows 上做不到。
 
-**口径说明**：这里的"单条 RTT"是"入环 → 撮合完成"的往返，不含 match_out 环。
-出口环的开销由三进程 demo 覆盖（端到端整链路）。两者的数字不可直接相加。
+**口径说明**：上表是 2026-12-12 的旧口径（只经 `match_in`、consumer 用 `BufferSink`
+不写 `match_out`）。**2026-12-19 起 `--ring` 已改为同时经 `match_in` 与 `match_out`**
+（吞吐 3 线程 + distributor 排空 `match_out`；RTT 2 线程，producer 兼作 distributor 等
+终态回报被消费），与 `zrm_xbench --mode latency` 的端到端计时口径一致。
+旧口径与新口径不可直接比较：多一个出口环使 RTT p50 约增 250–300 ns
+（临时实验：单环 216–240 ns vs 双环 487–542 ns，同核组 10/12）。
+新口径下 1 产品 RTT p50 ≈ 464 ns、1000 产品 ≈ 551 ns；吞吐 1 产品 ≈ 10.6 M、1000 产品 ≈ 6.9 M
+（绑核 10/12/14，5 轮中位数，`stalls=0 dropped=0`）。
 
 ### 2.1.3 跨进程基准实测（`zrm_xbench`，2026-12-12）
 
