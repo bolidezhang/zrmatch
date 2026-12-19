@@ -651,3 +651,62 @@ TEST(symbols_are_isolated) {
 }
 
 
+
+// 运行时容量（A1）：Shard<> 从配置里的 order_pool_capacity / index_capacity 取容量。
+TEST(runtime_capacity_from_config) {
+    ShardConfig cfg = make_cfg();
+    cfg.order_pool_capacity = 16;
+    cfg.index_capacity = 32;
+    Shard<> shard(cfg);
+    CHECK_EQ(shard.pool().capacity(), 16u);
+    CHECK_EQ(shard.pool().free_count(), 16u);
+    // 容量 16 的池：挂 16 单后第 17 单被拒为 BookFull。
+    BufferSink sink(nullptr, 0);
+    std::vector<ExecutionReport> buf(64);
+    BufferSink out(buf.data(), buf.size());
+    for (int i = 0; i < 16; ++i) {
+        OrderRequest c{};
+        c.op = static_cast<std::uint8_t>(RequestKind::NewOrder);
+        c.order_id = static_cast<order_id_t>(i + 1);
+        c.symbol = kSymA;
+        c.side = static_cast<std::uint8_t>(Side::Buy);
+        c.type = static_cast<std::uint8_t>(OrderType::Limit);
+        c.price = 100 + i;
+        c.qty = 1;
+        c.user_id = 1;
+        shard.process(c, out);
+    }
+    CHECK_EQ(shard.pool().free_count(), 0u);
+    OrderRequest c{};
+    c.op = static_cast<std::uint8_t>(RequestKind::NewOrder);
+    c.order_id = 999;
+    c.symbol = kSymA;
+    c.side = static_cast<std::uint8_t>(Side::Buy);
+    c.type = static_cast<std::uint8_t>(OrderType::Limit);
+    c.price = 120;
+    c.qty = 1;
+    c.user_id = 1;
+    out.clear();
+    shard.process(c, out);
+    CHECK_EQ(out.count(), std::size_t{1});
+    CHECK_EQ(buf[0].kind, static_cast<std::uint8_t>(ReportKind::Rejected));
+    CHECK_EQ(buf[0].reason, kReasonBookFull);
+}
+
+// 编译期特化分支：with_shard 未给容量走 DefaultShard（编译期内联），给了容量走 RuntimeShard。
+TEST(with_shard_selects_compile_or_runtime) {
+    ShardConfig cfg = make_cfg();
+    const bool compile_path = with_shard(cfg, [&](auto& s) {
+        return std::is_same_v<std::decay_t<decltype(s)>, DefaultShard> &&
+               s.pool().capacity() == kOrdersPerShard;
+    });
+    CHECK(compile_path);
+
+    cfg.order_pool_capacity = 16;
+    cfg.index_capacity = 32;
+    const bool runtime_path = with_shard(cfg, [&](auto& s) {
+        return std::is_same_v<std::decay_t<decltype(s)>, RuntimeShard> &&
+               s.pool().capacity() == 16u;
+    });
+    CHECK(runtime_path);
+}

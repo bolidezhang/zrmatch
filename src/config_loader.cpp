@@ -52,6 +52,69 @@ bool in_range(std::int64_t v, std::int64_t lo, std::int64_t hi) {
     return v >= lo && v <= hi;
 }
 
+// 容量字段校验：0（默认）或 2 的幂、在上限内；有效值须满足 index >= 2 * orders。
+bool validate_capacities(const ShardConfig& cfg, std::string& err) {
+    const std::uint32_t oc = cfg.order_pool_capacity;
+    const std::uint32_t ic = cfg.index_capacity;
+    if (oc != 0) {
+        if ((oc & (oc - 1)) != 0) {
+            err = "order_pool_capacity must be a power of 2";
+            return false;
+        }
+        if (oc > kMaxOrderPoolCapacity) {
+            err = "order_pool_capacity exceeds kMaxOrderPoolCapacity";
+            return false;
+        }
+    }
+    if (ic != 0) {
+        if (ic < 2 || (ic & (ic - 1)) != 0) {
+            err = "index_capacity must be a power of 2 >= 2";
+            return false;
+        }
+        if (ic > kMaxIndexCapacity) {
+            err = "index_capacity exceeds kMaxIndexCapacity";
+            return false;
+        }
+    }
+    // 交叉约束：有效值须满足 index >= 2 * orders（负载因子 <= 0.5）。
+    // 只设了其中一个时，另一个取默认值后可能不满足，这里统一拒绝。
+    if (effective_index_capacity(cfg) < 2u * effective_order_capacity(cfg)) {
+        err = "index_capacity must be >= 2 * order_pool_capacity";
+        return false;
+    }
+    return true;
+}
+
+// 解析可选的 order_pool_capacity / index_capacity 字段。
+bool parse_capacities(const JsonValue& obj, ShardConfig& cfg, const std::string& where,
+                      std::string& err) {
+    if (obj.find("order_pool_capacity") != nullptr) {
+        std::int64_t v = 0;
+        if (!read_int(obj, "order_pool_capacity", v, err)) {
+            err = where + ": " + err;
+            return false;
+        }
+        if (!in_range(v, 0, kMaxOrderPoolCapacity)) {
+            err = where + ": 'order_pool_capacity' out of range";
+            return false;
+        }
+        cfg.order_pool_capacity = static_cast<std::uint32_t>(v);
+    }
+    if (obj.find("index_capacity") != nullptr) {
+        std::int64_t v = 0;
+        if (!read_int(obj, "index_capacity", v, err)) {
+            err = where + ": " + err;
+            return false;
+        }
+        if (!in_range(v, 0, kMaxIndexCapacity)) {
+            err = where + ": 'index_capacity' out of range";
+            return false;
+        }
+        cfg.index_capacity = static_cast<std::uint32_t>(v);
+    }
+    return true;
+}
+
 // 解析一个 symbols 数组（单分片与集群的分片条目共用）。失败返回 false。
 bool parse_symbols(const JsonValue& syms, const std::string& path, std::vector<SymbolConfig>& out,
                    std::string& err) {
@@ -155,6 +218,9 @@ bool validate_config(const ShardConfig& cfg, std::string& err) {
         err = "symbols must not be empty";
         return false;
     }
+    if (!validate_capacities(cfg, err)) {
+        return false;
+    }
     std::unordered_set<symbol_t> seen;
     std::uint64_t total_ticks = 0;
     for (const SymbolConfig& s : cfg.symbols) {
@@ -208,6 +274,9 @@ std::uint64_t config_hash(const ShardConfig& cfg) noexcept {
         }
     };
     mix(cfg.shard_id, 4);
+    // 容量取有效值（0 回退默认），这样"省略容量"与"显式写默认值"得到同一指纹。
+    mix(effective_order_capacity(cfg), 4);
+    mix(effective_index_capacity(cfg), 4);
     mix(cfg.symbols.size(), 4);
     for (const SymbolConfig& s : cfg.symbols) {
         mix(s.id, 4);
@@ -224,7 +293,8 @@ bool load_config(const std::string& path, ShardConfig& out, std::string& err) {
     if (!parse_root(path, root, err)) {
         return false;
     }
-    if (!check_keys(root, {"shard_id", "symbols"}, path, err)) {
+    if (!check_keys(root, {"shard_id", "order_pool_capacity", "index_capacity", "symbols"}, path,
+                    err)) {
         return false;
     }
 
@@ -235,6 +305,9 @@ bool load_config(const std::string& path, ShardConfig& out, std::string& err) {
             return false;
         }
         cfg.shard_id = static_cast<std::uint32_t>(sid->as_int());
+    }
+    if (!parse_capacities(root, cfg, path, err)) {
+        return false;
     }
 
     const JsonValue* syms = root.find("symbols");
@@ -347,7 +420,8 @@ bool load_cluster_config(const std::string& path, ClusterConfig& out, std::strin
             err = where + " must be an object";
             return false;
         }
-        if (!check_keys(item, {"shard_id", "cpu", "symbols"}, where, err)) {
+        if (!check_keys(item, {"shard_id", "cpu", "order_pool_capacity", "index_capacity",
+                               "symbols"}, where, err)) {
             return false;
         }
         ShardEntry e;
@@ -361,6 +435,9 @@ bool load_cluster_config(const std::string& path, ClusterConfig& out, std::strin
             return false;
         }
         e.cfg.shard_id = static_cast<std::uint32_t>(sid);
+        if (!parse_capacities(item, e.cfg, where, err)) {
+            return false;
+        }
 
         if (item.find("cpu") != nullptr) {
             std::int64_t cpu = -1;

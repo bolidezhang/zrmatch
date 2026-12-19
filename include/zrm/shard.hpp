@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "zrm/book.hpp"
@@ -23,16 +24,17 @@
 
 namespace zrm {
 
-// 单分片容量（最简版取固定值；后续可按配置调整）。
-// 池 262144 × 64B = 16 MiB，索引 524288 × 16B = 8 MiB。
-inline constexpr std::uint32_t kOrdersPerShard = 1u << 18;
-inline constexpr std::uint32_t kIndexPerShard  = 1u << 19;
-
 // Probe：阶段探针（默认 NoProbe，编译期消除、零开销）。见 include/zrm/probe.hpp。
-template <std::uint32_t Orders, std::uint32_t IndexCap, class Probe = NoProbe>
+//
+// 容量（A1）：
+//   Orders / IndexCap 非 0：编译期容量，池与索引内联存储（默认配置、测试、基准走这条，零额外间接）；
+//   Orders / IndexCap 为 0：运行时容量，从 ShardConfig 的 order_pool_capacity /
+//     index_capacity 取（0 再回退 kOrdersPerShard / kIndexPerShard），池与索引堆上分配。
+template <std::uint32_t Orders = 0, std::uint32_t IndexCap = 0, class Probe = NoProbe>
 class Shard {
-    static_assert(IndexCap >= 2 * Orders, "index load factor must stay <= 0.5");
-    static_assert((IndexCap & (IndexCap - 1)) == 0, "index capacity must be a power of 2");
+    static_assert(Orders == 0 || IndexCap >= 2 * Orders, "index load factor must stay <= 0.5");
+    static_assert(Orders == 0 || (IndexCap & (IndexCap - 1)) == 0,
+                  "index capacity must be a power of 2");
 
 public:
     using Pool          = OrderPool<Orders>;
@@ -44,7 +46,8 @@ public:
     // 冷路径：按配置建簿。池与索引的构造会写触全部内存（预触页）。
     // 池与索引放在堆上（默认容量下 24 MiB），Shard 对象本身保持很小。
     explicit Shard(const ShardConfig& cfg)
-        : pool_(std::make_unique<Pool>()), index_(std::make_unique<Index>()) {
+        : pool_(std::make_unique<Pool>(Orders != 0 ? Orders : effective_order_capacity(cfg))),
+          index_(std::make_unique<Index>(IndexCap != 0 ? IndexCap : effective_index_capacity(cfg))) {
         // sym_map_ 只覆盖 [min_id, max_id] 这一段，跨度 = max_id - min_id + 1。
         // 产品号稠密（0..N-1）时与"从 0 开到 max_id"等价；产品号落在高位区间时
         // （如 1000000..1000099）不必为前面的空洞分配内存。
@@ -152,6 +155,21 @@ private:
     std::uint64_t            commands_ = 0;
 };
 
+// 编译期默认容量分片（池 2^18、索引 2^19；配置未显式给容量时走这条，零额外间接）。
 using DefaultShard = Shard<kOrdersPerShard, kIndexPerShard>;
+// 运行时容量分片（配置显式给了 order_pool_capacity / index_capacity 时走这条）。
+using RuntimeShard = Shard<>;
+
+// 按配置选择分片类型：未显式给容量 → DefaultShard（编译期）；否则 → RuntimeShard（运行时）。
+// 调用方用回调接收分片引用，避免把类型选择泄漏到调用点。
+template <class Fn>
+auto with_shard(const ShardConfig& cfg, Fn&& fn) -> decltype(fn(std::declval<RuntimeShard&>())) {
+    if (cfg.order_pool_capacity == 0 && cfg.index_capacity == 0) {
+        DefaultShard shard(cfg);
+        return fn(shard);
+    }
+    RuntimeShard shard(cfg);
+    return fn(shard);
+}
 
 }  // namespace zrm

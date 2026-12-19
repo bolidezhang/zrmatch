@@ -31,10 +31,14 @@ template <class Ladder, class Pool, class Index, class Probe = NoProbe>
 class Matcher {
 public:
     // 冷路径：绑定共享的池与索引，以及本产品的簿。
+    // 同时缓存池/索引的热路径视图（裸指针 + 计数指针），热路径不再经 pool_/index_
+    // 二次加载。
     void init(SymbolBook<Ladder>* book, Pool* pool, Index* index) noexcept {
-        book_  = book;
-        pool_  = pool;
-        index_ = index;
+        book_        = book;
+        pool_        = pool;
+        index_       = index;
+        pool_view_   = pool->view();
+        index_view_  = index->view();
     }
 
     // 处理一条命令，事件经 sink 写出。
@@ -80,18 +84,18 @@ private:
                 Level& lv = opp.level(bi);
                 while (remaining > 0 && lv.head != kNoSlot) {
                     const slot_t hs = lv.head;
-                    OrderNode& m = pool_->at(hs);
+                    OrderNode& m = pool_view_.at(hs);
                     const qty_t fill = (m.qty < remaining) ? m.qty : remaining;
                     sink.fill(c, m, maker_px, fill,
                               make_trade_id(book_->symbol(), book_->epoch(),
                                             book_->next_trade_seq()));
                     remaining -= fill;
                     if (fill == m.qty) {  // maker 全部成交，移出簿
-                        opp.unlink(bi, hs, *pool_);
-                        index_->erase(m.order_id);
-                        pool_->free(hs);
+                        opp.unlink(bi, hs, pool_view_);
+                        index_view_.erase(m.order_id);
+                        pool_view_.free(hs);
                     } else {  // maker 部分成交，留在档首
-                        opp.reduce_head(bi, hs, fill, *pool_);
+                        opp.reduce_head(bi, hs, fill, pool_view_);
                     }
                 }
             }
@@ -115,22 +119,22 @@ private:
         {
             ProbeScope<Probe> ps(Stage::Rest);
             // Limit / MarketProtected：余量以 c.price 挂簿。li 由 validate 算出（已确认 >= 0）。
-            const slot_t s = pool_->alloc();
+            const slot_t s = pool_view_.alloc();
             if (s == kNoSlot) {
                 sink.reject(c, kReasonBookFull);
                 return;
             }
-            OrderNode& o = pool_->at(s);
+            OrderNode& o = pool_view_.at(s);
             o.order_id = c.order_id;
             o.user_id  = c.user_id;
             o.price    = c.price;
             o.qty      = remaining;
             o.symbol   = c.symbol;
             o.type     = c.type;
-            book_->ladder(taker).append(li, s, remaining, *pool_);
-            if (!index_->insert(c.order_id, s)) {  // 索引容量 ≥ 2 × 池容量，正常不会失败
-                book_->ladder(taker).unlink(li, s, *pool_);
-                pool_->free(s);
+            book_->ladder(taker).append(li, s, remaining, pool_view_);
+            if (!index_view_.insert(c.order_id, s)) {  // 索引容量 ≥ 2 × 池容量，正常不会失败
+                book_->ladder(taker).unlink(li, s, pool_view_);
+                pool_view_.free(s);
                 sink.reject(c, kReasonBookFull);
                 return;
             }
@@ -144,21 +148,21 @@ private:
     template <ReportSink Sink>
     void handle_cancel(const OrderRequest& c, Sink& sink) noexcept {
         ProbeScope<Probe> ps(Stage::Cancel);
-        const slot_t s = index_->find(c.order_id);
+        const slot_t s = index_view_.find(c.order_id);
         if (s == kNoSlot) {
             sink.cancel_rejected(c, kReasonUnknownOrder);
             return;
         }
-        const OrderNode& o = pool_->at(s);
+        const OrderNode& o = pool_view_.at(s);
         if (o.symbol != c.symbol) {  // 订单不在该产品下
             sink.cancel_rejected(c, kReasonUnknownOrder);
             return;
         }
         const price_t px = o.price;
         const qty_t remaining = o.qty;
-        book_->ladder(o.side()).unlink(static_cast<std::int32_t>(o.level_idx()), s, *pool_);
-        index_->erase(c.order_id);
-        pool_->free(s);
+        book_->ladder(o.side()).unlink(static_cast<std::int32_t>(o.level_idx()), s, pool_view_);
+        index_view_.erase(c.order_id);
+        pool_view_.free(s);
         sink.canceled(c, px, remaining, kReasonNone);
     }
 
@@ -171,7 +175,7 @@ private:
             sink.reject(c, kReasonBadOrderId);
             return false;
         }
-        if (index_->find(c.order_id) != kNoSlot) {
+        if (index_view_.find(c.order_id) != kNoSlot) {
             sink.reject(c, kReasonDupOrderId);
             return false;
         }
@@ -207,6 +211,9 @@ private:
     SymbolBook<Ladder>* book_  = nullptr;  // 本产品订单簿（买 / 卖两个 DenseLadder）
     Pool*               pool_  = nullptr;  // 分片共享的订单池（槽位分配 / 回收）
     Index*              index_ = nullptr;  // 分片共享的订单号 → 槽位索引（查重 / 挂单 / 撤单）
+    // 池 / 索引的热路径视图（init() 时缓存；热路径只读它们，不经 pool_/index_ 二次加载）。
+    typename Pool::View  pool_view_{};
+    typename Index::View index_view_{};
 };
 
 }  // namespace zrm

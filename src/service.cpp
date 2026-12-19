@@ -106,8 +106,8 @@ bool attach_waiting(Segment& seg, const ShardConfig& cfg, const std::string& ins
 }
 
 // 把计数发布到共享控制块。冷路径：只在空闲或每 4096 批时调用。
-template <class Sink>
-void publish_counters(SegmentControl& ctl, const DefaultShard& shard, const Sink& sink) noexcept {
+template <class Sink, class ShardT>
+void publish_counters(SegmentControl& ctl, const ShardT& shard, const Sink& sink) noexcept {
     const SinkCounters& c = sink.counters();
     ctl.commands.store(shard.commands(), std::memory_order_relaxed);
     ctl.events.store(c.events, std::memory_order_relaxed);
@@ -120,8 +120,8 @@ void publish_counters(SegmentControl& ctl, const DefaultShard& shard, const Sink
 
 // ---------------------------------------------------------------- matcher
 
-template <class Spin>
-int match_loop(DefaultShard& shard, Segment& seg, const MatcherOptions& opt) {
+template <class ShardT, class Spin>
+int match_loop(ShardT& shard, Segment& seg, const MatcherOptions& opt) {
     MatchIn& in = seg.match_in();
     SegmentControl& ctl = seg.control();
     RingSink<MatchOut, Spin> sink(seg.match_out(), StopToken{&g_stop_requested, &ctl.stop});
@@ -382,14 +382,16 @@ int run_matcher(const ShardConfig& cfg, const MatcherOptions& opt) {
     }
 
     // 冷路径：建簿（分配并写触池、索引、价格梯）。
-    DefaultShard shard(cfg);
-    seg.control().state.store(kStateRunning, std::memory_order_release);
-    ZRLOG_INFO("matcher started: instance={} shard={} symbols={} segment={} bytes={}",
-               opt.instance, cfg.shard_id, cfg.symbols.size(), seg.name(),
-               Segment::kSegmentBytes);
-
-    const int rc = opt.yield_spin ? match_loop<SpinYield>(shard, seg, opt)
-                                  : match_loop<SpinPause>(shard, seg, opt);
+    // 配置未显式给容量 → DefaultShard（编译期内联存储，零额外间接）；
+    // 显式给了 order_pool_capacity / index_capacity → RuntimeShard（堆上运行时容量）。
+    const int rc = with_shard(cfg, [&](auto& shard) {
+        seg.control().state.store(kStateRunning, std::memory_order_release);
+        ZRLOG_INFO("matcher started: instance={} shard={} symbols={} pool_cap={} index_cap={} segment={} bytes={}",
+                   opt.instance, cfg.shard_id, cfg.symbols.size(), shard.pool().capacity(),
+                   effective_index_capacity(cfg), seg.name(), Segment::kSegmentBytes);
+        return opt.yield_spin ? match_loop<decltype(shard), SpinYield>(shard, seg, opt)
+                              : match_loop<decltype(shard), SpinPause>(shard, seg, opt);
+    });
 
     seg.control().exit_code.store(static_cast<std::uint32_t>(rc), std::memory_order_relaxed);
     seg.control().state.store(kStateStopped, std::memory_order_release);

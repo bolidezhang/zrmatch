@@ -6,6 +6,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <type_traits>
 
 #include "zrm/types.hpp"
 
@@ -50,41 +52,88 @@ static_assert(offsetof(OrderNode, level)    == 36, "OrderNode: level must be at 
 static_assert(offsetof(OrderNode, symbol)   == 40, "OrderNode: symbol must be at 40");
 static_assert(offsetof(OrderNode, type)     == 44, "OrderNode: type must be at 44");
 
-template <std::uint32_t Capacity>
+// 容量可配置：
+//   Capacity > 0：编译期容量，内联 std::array 存储（零额外间接；默认配置、测试、基准走这条）；
+//   Capacity == 0：运行时容量，由构造参数给出，堆上 unique_ptr 存储（配置显式给容量时走这条）。
+template <std::uint32_t Capacity = 0>
 class OrderPool {
-    static_assert(Capacity > 0 && Capacity < kNoSlot, "invalid capacity");
+    static_assert(Capacity == 0 || (Capacity > 0 && Capacity < kNoSlot), "invalid capacity");
+
+    template <class T>
+    using Storage = std::conditional_t<Capacity != 0, std::array<T, Capacity != 0 ? Capacity : 1>,
+                                       std::unique_ptr<T[]>>;
 
 public:
+    // 编译期容量；0 表示运行时容量（见 capacity()）。
     static constexpr std::uint32_t kCapacity = Capacity;
 
-    OrderPool() noexcept {
+    // 热路径访问器：缓存底层数组与空闲栈的裸指针。Matcher 在 init() 时取一份常驻成员，
+    // 热路径直接经它访问，不再每次 at() 都从 pool 对象再加载一次 orders_ 指针。
+    struct View {
+        OrderNode*     orders     = nullptr;  // 节点数组
+        slot_t*        free_stack = nullptr;  // 空闲槽位栈
+        std::uint32_t* free_count = nullptr;  // 栈深度（指向 OrderPool::free_count_）
+
+        OrderNode& at(slot_t s) noexcept {
+            return orders[s];
+        }
+        const OrderNode& at(slot_t s) const noexcept {
+            return orders[s];
+        }
+        slot_t alloc() noexcept {
+            if (*free_count == 0) {
+                return kNoSlot;
+            }
+            return free_stack[--(*free_count)];
+        }
+        void free(slot_t s) noexcept {
+            free_stack[(*free_count)++] = s;
+        }
+    };
+
+    explicit OrderPool(std::uint32_t capacity = Capacity) noexcept
+        : capacity_(Capacity != 0 ? Capacity : (capacity != 0 ? capacity : 1u)) {
+        if constexpr (Capacity == 0) {
+            orders_ = std::make_unique<OrderNode[]>(capacity_);
+            free_   = std::make_unique<slot_t[]>(capacity_);
+        }
         reset();
         prewarm();
     }
 
+    std::uint32_t capacity() const noexcept {
+        return capacity_;
+    }
+
+    // 热路径访问器（见 View）。
+    View view() noexcept {
+        return View{nodes_ptr(), free_stack_ptr(), &free_count_};
+    }
+
     void reset() noexcept {
-        for (std::uint32_t i = 0; i < Capacity; ++i) {
-            free_[i] = Capacity - 1u - i;  // 逆序压栈：首次 alloc 得到槽位 0
+        slot_t* fs = free_stack_ptr();
+        for (std::uint32_t i = 0; i < capacity_; ++i) {
+            fs[i] = capacity_ - 1u - i;  // 逆序压栈：首次 alloc 得到槽位 0
         }
-        free_count_ = Capacity;
+        free_count_ = capacity_;
     }
 
     slot_t alloc() noexcept {
         if (free_count_ == 0) {
             return kNoSlot;
         }
-        return free_[--free_count_];
+        return free_stack_ptr()[--free_count_];
     }
 
     void free(slot_t s) noexcept {
-        free_[free_count_++] = s;
+        free_stack_ptr()[free_count_++] = s;
     }
 
     OrderNode& at(slot_t s) noexcept {
-        return orders_[s];
+        return nodes_ptr()[s];
     }
     const OrderNode& at(slot_t s) const noexcept {
-        return orders_[s];
+        return nodes_ptr()[s];
     }
 
     std::uint32_t free_count() const noexcept {
@@ -92,28 +141,52 @@ public:
     }
 
 private:
+    OrderNode* nodes_ptr() noexcept {
+        if constexpr (Capacity != 0) {
+            return orders_.data();
+        } else {
+            return orders_.get();
+        }
+    }
+    const OrderNode* nodes_ptr() const noexcept {
+        if constexpr (Capacity != 0) {
+            return orders_.data();
+        } else {
+            return orders_.get();
+        }
+    }
+    slot_t* free_stack_ptr() noexcept {
+        if constexpr (Capacity != 0) {
+            return free_.data();
+        } else {
+            return free_.get();
+        }
+    }
+
     // 冷路径：每页写触一次，避免盘中首次访问某页时缺页（单次 1–5µs）。
     void prewarm() noexcept {
-        volatile char* p = reinterpret_cast<volatile char*>(orders_.data());
-        const std::size_t bytes = sizeof(OrderNode) * static_cast<std::size_t>(Capacity);
+        volatile char* p = reinterpret_cast<volatile char*>(nodes_ptr());
+        const std::size_t bytes = sizeof(OrderNode) * static_cast<std::size_t>(capacity_);
         for (std::size_t off = 0; off < bytes; off += 4096) {
             p[off] = 0;
         }
     }
 
-    // 订单节点存储：槽位号就是数组下标（at(s) 即 orders_[s]）。容量 × 64B（默认 2^18 → 16 MiB）。
-    // 节点只在 alloc() 之后由挂簿路径整体赋值；因下标寻址，槽位号不含地址信息。
-    // 构造时 prewarm() 逐页写触，避免运行期缺页。
-    std::array<OrderNode, Capacity> orders_;
+    // 订单节点存储：槽位号就是数组下标（at(s) 即 nodes_ptr()[s]）。容量 × 64B（默认 2^18 → 16 MiB）。
+    // 编译期容量时内联在对象里；运行时容量时堆上分配。构造时 prewarm() 逐页写触。
+    Storage<OrderNode> orders_;
 
     // 空闲槽位栈（LIFO）：有效元素是 free_[0..free_count_-1]，栈顶为 free_[free_count_-1]。
-    // 构造 reset() 逆序填充（free_[i] = Capacity-1-i），首次 alloc 从槽位 0 起递增分配；
+    // 构造 reset() 逆序填充（free_[i] = capacity_-1-i），首次 alloc 从槽位 0 起递增分配；
     // 归还的槽位压回栈顶，下次 alloc 立即复用（刚访问过的节点缓存行还热）。
-    std::array<slot_t, Capacity>    free_;
+    Storage<slot_t>    free_;
 
     // 空闲槽位数 = 栈深度。0 表示池满：alloc() 返回 kNoSlot（撮合层转 kReasonBookFull）。
-    // 不变量：0 <= free_count_ <= Capacity；只能 free() 由 alloc() 给出且已不在簿上的槽位。
-    std::uint32_t free_count_ = Capacity;
+    // 不变量：0 <= free_count_ <= capacity_；只能 free() 由 alloc() 给出且已不在簿上的槽位。
+    std::uint32_t free_count_ = 0;
+
+    // 有效容量（构造时确定，之后不变）。编译期容量时为 Capacity。
+    std::uint32_t capacity_ = 0;
 };
 
 }  // namespace zrm

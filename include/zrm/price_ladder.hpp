@@ -135,7 +135,9 @@ public:
     }
 
     // 挂簿：追加到档尾（FIFO）。同时记录订单的档位句柄，供撤单 O(1) 定位。
-    void append(std::int32_t i, slot_t s, qty_t q, Pool& pool) noexcept {
+    // PoolLike 可以是 Pool&（测试）或 Pool::View（撮合热路径的缓存指针视图）。
+    template <class PoolLike>
+    void append(std::int32_t i, slot_t s, qty_t q, PoolLike& pool) noexcept {
         Level& lv = levels_[i];
         OrderNode& o = pool.at(s);
         o.prev = lv.tail;
@@ -157,7 +159,8 @@ public:
     }
 
     // 摘链：撤单或全部成交。档空则清位图并重算最优档。
-    void unlink(std::int32_t i, slot_t s, Pool& pool) noexcept {
+    template <class PoolLike>
+    void unlink(std::int32_t i, slot_t s, PoolLike& pool) noexcept {
         Level& lv = levels_[i];
         OrderNode& o = pool.at(s);
         if (o.prev != kNoSlot) {
@@ -182,7 +185,8 @@ public:
     }
 
     // 部分成交：档总量与订单剩余量同步扣减，订单仍留在档首。
-    void reduce_head(std::int32_t i, slot_t s, qty_t q, Pool& pool) noexcept {
+    template <class PoolLike>
+    void reduce_head(std::int32_t i, slot_t s, qty_t q, PoolLike& pool) noexcept {
         levels_[i].total -= q;
         pool.at(s).qty -= q;
     }

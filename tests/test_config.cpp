@@ -280,3 +280,103 @@ TEST(config_is_cluster_detects_kind) {
     std::remove(single.c_str());
     std::remove(multi.c_str());
 }
+
+// ---- 容量可配置（A1）----
+
+TEST(config_capacity_fields_parsed) {
+    const std::string path = write_temp("cap_ok", R"({
+        "shard_id": 0,
+        "order_pool_capacity": 32768,
+        "index_capacity": 65536,
+        "symbols": [ { "id": 0, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ]
+    })");
+    ShardConfig cfg;
+    std::string err;
+    CHECK(load_config(path, cfg, err));
+    std::remove(path.c_str());
+    CHECK_EQ(cfg.order_pool_capacity, std::uint32_t{32768});
+    CHECK_EQ(cfg.index_capacity, std::uint32_t{65536});
+    CHECK_EQ(effective_order_capacity(cfg), std::uint32_t{32768});
+    CHECK_EQ(effective_index_capacity(cfg), std::uint32_t{65536});
+}
+
+TEST(config_capacity_defaults_when_omitted) {
+    const std::string path = write_temp("cap_default", R"({
+        "shard_id": 0,
+        "symbols": [ { "id": 0, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ]
+    })");
+    ShardConfig cfg;
+    std::string err;
+    CHECK(load_config(path, cfg, err));
+    std::remove(path.c_str());
+    CHECK_EQ(cfg.order_pool_capacity, std::uint32_t{0});
+    CHECK_EQ(cfg.index_capacity, std::uint32_t{0});
+    CHECK_EQ(effective_order_capacity(cfg), kOrdersPerShard);
+    CHECK_EQ(effective_index_capacity(cfg), kIndexPerShard);
+}
+
+TEST(config_capacity_rejects_invalid) {
+    auto rejects = [](const char* caps) {
+        const std::string body = std::string(R"({"shard_id":0,)") + caps +
+                                 R"(,"symbols":[{"id":0,"base_price":100,"tick_size":1,"num_ticks":64}]})";
+        const std::string path = write_temp("cap_bad", body);
+        ShardConfig cfg;
+        std::string err;
+        const bool ok = load_config(path, cfg, err);
+        std::remove(path.c_str());
+        return !ok;
+    };
+    CHECK(rejects(R"("order_pool_capacity":30000,"index_capacity":65536)"));  // 非 2 的幂
+    CHECK(rejects(R"("order_pool_capacity":32768,"index_capacity":32768)"));  // index < 2*orders
+    CHECK(!rejects(R"("order_pool_capacity":32768)"));                        // 只设 orders：默认 index 2^19 够用
+    CHECK(rejects(R"("index_capacity":65536)"));                              // 只设 index：默认 orders 2^18 不满足
+    CHECK(!rejects(R"("order_pool_capacity":0,"index_capacity":0)"));         // 0 合法（默认）
+}
+
+TEST(config_hash_includes_capacity) {
+    ShardConfig a;
+    SymbolConfig s;
+    s.id = 1;
+    s.base_price = 100;
+    s.tick_size = 1;
+    s.num_ticks = 64;
+    a.symbols.push_back(s);
+
+    ShardConfig b = a;
+    b.order_pool_capacity = 32768;
+    b.index_capacity = 65536;
+    CHECK(config_hash(a) != config_hash(b));
+
+    // 显式写默认值 == 省略（有效值相同）。
+    ShardConfig c = a;
+    c.order_pool_capacity = kOrdersPerShard;
+    c.index_capacity = kIndexPerShard;
+    CHECK_EQ(config_hash(a), config_hash(c));
+
+    // 显式容量 32768 与显式默认值不同。
+    ShardConfig d = b;
+    d.order_pool_capacity = kOrdersPerShard;
+    d.index_capacity = kIndexPerShard;
+    CHECK(config_hash(b) != config_hash(d));
+}
+
+TEST(cluster_capacity_fields_parsed) {
+    const std::string path = write_temp("cluster_cap", R"({
+        "instance": "cap",
+        "shards": [
+            { "shard_id": 0, "cpu": 12, "order_pool_capacity": 16384, "index_capacity": 32768,
+              "symbols": [ { "id": 0, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ] },
+            { "shard_id": 1, "symbols": [ { "id": 1, "base_price": 100, "tick_size": 1, "num_ticks": 64 } ] }
+        ]
+    })");
+    ClusterConfig c;
+    std::string err;
+    CHECK(load_cluster_config(path, c, err));
+    std::remove(path.c_str());
+    CHECK_EQ(c.shards.size(), std::size_t{2});
+    CHECK_EQ(c.shards[0].cfg.order_pool_capacity, std::uint32_t{16384});
+    CHECK_EQ(c.shards[0].cfg.index_capacity, std::uint32_t{32768});
+    CHECK_EQ(effective_order_capacity(c.shards[0].cfg), std::uint32_t{16384});
+    CHECK_EQ(c.shards[1].cfg.order_pool_capacity, std::uint32_t{0});
+    CHECK_EQ(effective_order_capacity(c.shards[1].cfg), kOrdersPerShard);
+}

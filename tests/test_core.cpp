@@ -440,3 +440,69 @@ TEST(json_parse_rejects_malformed) {
     CHECK(!parse_json(R"({"a":)", v, err));              // 截断
     CHECK(!parse_json(R"({"a":"\x"})", v, err));         // 非法转义
 }
+
+// 运行时容量（A1）：OrderPool<> / OrderIndex<> 用构造参数定容量。
+TEST(order_pool_runtime_capacity) {
+    OrderPool<> pool(16);
+    CHECK_EQ(pool.capacity(), 16u);
+    CHECK_EQ(pool.free_count(), 16u);
+    std::vector<slot_t> got;
+    for (int i = 0; i < 16; ++i) {
+        const slot_t s = pool.alloc();
+        CHECK(s != kNoSlot);
+        got.push_back(s);
+    }
+    CHECK_EQ(got[0], slot_t{0});
+    CHECK_EQ(pool.alloc(), kNoSlot);
+    pool.free(got[5]);
+    CHECK_EQ(pool.alloc(), got[5]);  // LIFO
+}
+
+TEST(order_index_runtime_capacity) {
+    OrderIndex<> idx(256);
+    CHECK_EQ(idx.capacity(), 256u);
+    const std::uint64_t n = 100;
+    for (std::uint64_t i = 1; i <= n; ++i) {
+        CHECK(idx.insert(i * 7919, static_cast<slot_t>(i)));
+    }
+    for (std::uint64_t i = 1; i <= n; ++i) {
+        CHECK_EQ(idx.find(i * 7919), static_cast<slot_t>(i));
+    }
+    for (std::uint64_t i = 10; i <= n; i += 10) {
+        CHECK(idx.erase(i * 7919));
+    }
+    for (std::uint64_t i = 1; i <= n; ++i) {
+        const slot_t want = (i % 10 == 0) ? kNoSlot : static_cast<slot_t>(i);
+        CHECK_EQ(idx.find(i * 7919), want);
+    }
+    CHECK_EQ(idx.count(), static_cast<std::uint32_t>(n - 10));
+}
+
+// 热路径缓存指针（View）：OrderPool::View / OrderIndex::View 与容器语义一致。
+TEST(pool_view_matches_pool) {
+    OrderPool<16> pool;
+    auto v = pool.view();
+    CHECK_EQ(v.alloc(), slot_t{0});
+    CHECK_EQ(pool.free_count(), 15u);
+    CHECK_EQ(v.alloc(), slot_t{1});
+    v.free(slot_t{0});
+    CHECK_EQ(pool.free_count(), 15u);
+    CHECK_EQ(pool.alloc(), slot_t{0});  // LIFO：刚归还的槽位先复用
+    pool.at(5).qty = 42;
+    CHECK_EQ(v.at(5).qty, qty_t{42});
+    v.at(5).qty = 7;
+    CHECK_EQ(pool.at(5).qty, qty_t{7});
+}
+
+TEST(index_view_matches_index) {
+    OrderIndex<1024> idx;
+    auto v = idx.view();
+    CHECK(v.insert(12345, slot_t{7}));
+    CHECK_EQ(idx.find(12345), slot_t{7});
+    CHECK_EQ(v.find(12345), slot_t{7});
+    CHECK_EQ(idx.count(), 1u);
+    CHECK(v.erase(12345));
+    CHECK_EQ(idx.find(12345), kNoSlot);
+    CHECK_EQ(idx.count(), 0u);
+    CHECK(v.find(12345) == kNoSlot);
+}

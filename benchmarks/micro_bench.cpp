@@ -172,7 +172,8 @@ std::uint32_t peak_pool_usage(const ShardConfig& cfg, const std::vector<OrderReq
     ShardT shard(cfg);
     std::vector<ExecutionReport> buf(kEventBufLocal);
     BufferSink sink(buf.data(), buf.size());
-    std::uint32_t min_free = ShardT::Pool::kCapacity;
+    const std::uint32_t cap = shard.pool().capacity();
+    std::uint32_t min_free = cap;
     std::uint64_t book_full = 0;
     auto feed = [&](const std::vector<OrderRequest>& v) {
         for (const OrderRequest& c : v) {
@@ -191,7 +192,7 @@ std::uint32_t peak_pool_usage(const ShardConfig& cfg, const std::vector<OrderReq
     if (book_full_out != nullptr) {
         *book_full_out = book_full;
     }
-    return ShardT::Pool::kCapacity - min_free;  // 峰值占用槽数
+    return cap - min_free;  // 峰值占用槽数
 }
 
 // 建一个预热过的分片：全新状态 + 跑完 warm 流。
@@ -492,11 +493,12 @@ int main(int argc, char** argv) {
         std::uint64_t book_full = 0;
         const std::uint32_t peak =
             peak_pool_usage<DefaultShard>(cfg, warm, cmds, &book_full);
+        const std::uint32_t pool_cap = effective_order_capacity(cfg);
         std::printf("  products=%u samples=%" PRIu64 ": peak live orders = %u "
                     "(pool capacity %u, %.1f%% used)\n",
-                    opt.products, opt.samples, peak, DefaultShard::Pool::kCapacity,
+                    opt.products, opt.samples, peak, pool_cap,
                     100.0 * static_cast<double>(peak) /
-                        static_cast<double>(DefaultShard::Pool::kCapacity));
+                        static_cast<double>(pool_cap));
         std::printf("  kReasonBookFull count = %" PRIu64 "  %s\n", book_full,
                     book_full == 0 ? "(no rejection — capacity is sufficient)"
                                    : "(CAPACITY TOO SMALL for this stream)");
