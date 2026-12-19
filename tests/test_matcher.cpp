@@ -553,29 +553,19 @@ TEST(empty_shard_rejects_every_symbol) {
 }
 
 // min_id = 0 时跨度是 max_id + 1（与"从 0 开"等价）；min_id = 0 且 max_id 是
-// 32 位最大值时跨度为 2^32，在 uint32_t 上算会回绕成 0。构造只含两端的配置，
-// 若跨度算错，sym_map_ 会是空表、两个端点都会越界或被拒。
+// 32 位最大值时跨度为 2^32，在 uint32_t 上算会回绕成 0。
+//
+// 只测 symbol_map_span 本身：构造含 id=0 与 id=kMaxSymbolId 的 Shard 会真的
+// 分配 2^32 × 4B = 16GB 的 sym_map_，7GB 内存的机器上直接 bad_alloc。
 TEST(symbol_map_span_at_full_32_bit_range) {
-    ShardConfig cfg;
-    for (symbol_t id : {symbol_t{0}, kMaxSymbolId}) {
-        SymbolConfig s;
-        s.id         = id;
-        s.base_price = 100;
-        s.tick_size  = 1;
-        s.num_ticks  = 64;
-        cfg.symbols.push_back(s);
-    }
-    Fix f{cfg};
-    CHECK(is_kind(at(f.run(buy(1, 100, 5, OrderType::Limit, symbol_t{0})), 0),
-                 ReportKind::Accepted));
-    CHECK(is_kind(at(f.run(sell(2, 105, 5, OrderType::Limit, kMaxSymbolId)), 0),
-                 ReportKind::Accepted));
-    CHECK_EQ(f.shard().book(symbol_t{0})->best_bid(), price_t{100});
-    CHECK_EQ(f.shard().book(kMaxSymbolId)->best_ask(), price_t{105});
-
-    const auto mid = f.run(buy(3, 100, 5, OrderType::Limit, symbol_t{12345}));
-    CHECK_EQ(mid.size(), std::size_t{1});
-    CHECK_EQ(at(mid, 0).reason, std::uint32_t{kReasonUnknownSymbol});
+    CHECK_EQ(symbol_map_span(0, 0), std::size_t{1});
+    CHECK_EQ(symbol_map_span(5, 5), std::size_t{1});
+    CHECK_EQ(symbol_map_span(0, 7), std::size_t{8});
+    CHECK_EQ(symbol_map_span(1000, 1002), std::size_t{3});
+    // 2^32 跨度：uint32_t 上算会回绕成 0。
+    CHECK_EQ(symbol_map_span(0, kMaxSymbolId), std::size_t{1} << 32);
+    CHECK_EQ(symbol_map_span(1, kMaxSymbolId), (std::size_t{1} << 32) - 1);
+    CHECK(symbol_map_span(0, kMaxSymbolId) > std::size_t{0xFFFFFFFFu});
 }
 
 TEST(reject_when_pool_is_full) {

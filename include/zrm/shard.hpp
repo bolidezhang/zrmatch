@@ -24,6 +24,12 @@
 
 namespace zrm {
 
+// sym_map_ 的跨度 = max_id - min_id + 1。必须在 size_t 上算：
+// min_id = 0 且 max_id = 2^32-1 时跨度是 2^32，在 uint32_t 上算会回绕成 0。
+inline constexpr std::size_t symbol_map_span(symbol_t min_id, symbol_t max_id) noexcept {
+    return static_cast<std::size_t>(max_id) - static_cast<std::size_t>(min_id) + 1;
+}
+
 // Probe：阶段探针（默认 NoProbe，编译期消除、零开销）。见 include/zrm/probe.hpp。
 //
 // 容量（A1）：
@@ -64,11 +70,9 @@ public:
                     max_id = s.id;
                 }
             }
-            // 在 size_t 上做减法：min_id = 0 且 max_id = 2^32-1 时跨度是 2^32，
-            // 在 uint32_t 上算会回绕成 0。
-            const std::size_t span = static_cast<std::size_t>(max_id) -
-                                     static_cast<std::size_t>(min_id_) + 1;
-            sym_map_.assign(span, kNoSlot);
+            // 跨度在 size_t 上算（见 symbol_map_span）：min_id = 0 且 max_id = 2^32-1
+            // 时跨度是 2^32，在 uint32_t 上算会回绕成 0。
+            sym_map_.assign(symbol_map_span(min_id_, max_id), kNoSlot);
         }
         books_.resize(cfg.symbols.size());
         matchers_.resize(cfg.symbols.size());
