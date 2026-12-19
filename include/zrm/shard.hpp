@@ -17,6 +17,7 @@
 #include "zrm/order_index.hpp"
 #include "zrm/order_pool.hpp"
 #include "zrm/price_ladder.hpp"
+#include "zrm/probe.hpp"
 #include "zrm/sink.hpp"
 #include "zrm/types.hpp"
 
@@ -27,7 +28,8 @@ namespace zrm {
 inline constexpr std::uint32_t kOrdersPerShard = 1u << 18;
 inline constexpr std::uint32_t kIndexPerShard  = 1u << 19;
 
-template <std::uint32_t Orders, std::uint32_t IndexCap>
+// Probe：阶段探针（默认 NoProbe，编译期消除、零开销）。见 include/zrm/probe.hpp。
+template <std::uint32_t Orders, std::uint32_t IndexCap, class Probe = NoProbe>
 class Shard {
     static_assert(IndexCap >= 2 * Orders, "index load factor must stay <= 0.5");
     static_assert((IndexCap & (IndexCap - 1)) == 0, "index capacity must be a power of 2");
@@ -37,7 +39,7 @@ public:
     using Index         = OrderIndex<IndexCap>;
     using Ladder        = DenseLadder<Pool>;
     using Book          = SymbolBook<Ladder>;
-    using ProductMatcher = Matcher<Ladder, Pool, Index>;
+    using ProductMatcher = Matcher<Ladder, Pool, Index, Probe>;
 
     // 冷路径：按配置建簿。池与索引的构造会写触全部内存（预触页）。
     // 池与索引放在堆上（默认容量下 24 MiB），Shard 对象本身保持很小。
@@ -81,10 +83,16 @@ public:
     template <ReportSink Sink>
     void process(const OrderRequest& c, Sink& sink) noexcept {
         ++commands_;
-        const slot_t i = slot_of(c.symbol);
-        if (i == kNoSlot) {
-            sink.reject(c, kReasonUnknownSymbol);
-            return;
+        slot_t i = kNoSlot;
+        {
+            // Dispatch 只包"symbol → 簿"的查表与派发，不包 on_command 内部
+            // （那由 Validate / Match / Rest / Cancel 各自计时）。
+            ProbeScope<Probe> ps(Stage::Dispatch);
+            i = slot_of(c.symbol);
+            if (i == kNoSlot) {
+                sink.reject(c, kReasonUnknownSymbol);
+                return;
+            }
         }
         matchers_[i].on_command(c, sink);
     }

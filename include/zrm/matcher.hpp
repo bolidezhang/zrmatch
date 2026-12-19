@@ -19,12 +19,15 @@
 #include "zrm/messages.hpp"
 #include "zrm/order_index.hpp"
 #include "zrm/order_pool.hpp"
+#include "zrm/probe.hpp"
 #include "zrm/sink.hpp"
 #include "zrm/types.hpp"
 
 namespace zrm {
 
-template <class Ladder, class Pool, class Index>
+// Probe：阶段探针（默认 NoProbe，编译期消除、零开销）。基准注入计时探针
+// 把 process() 按阶段计时，见 include/zrm/probe.hpp。
+template <class Ladder, class Pool, class Index, class Probe = NoProbe>
 class Matcher {
 public:
     // 冷路径：绑定共享的池与索引，以及本产品的簿。
@@ -54,8 +57,11 @@ private:
         // 限价 / 保护价单：validate 同时算出价格档下标，挂簿路径直接复用，不重复换算。
         // 两条梯的 base / tick / nticks 相同，下标与方向无关。
         std::int32_t li = -1;
-        if (!validate(c, sink, li)) {
-            return;
+        {
+            ProbeScope<Probe> ps(Stage::Validate);
+            if (!validate(c, sink, li)) {
+                return;
+            }
         }
 
         const Side taker = static_cast<Side>(c.side);
@@ -63,74 +69,81 @@ private:
         Ladder& opp = book_->ladder(opposite(taker));
         qty_t remaining = c.qty;
 
-        while (remaining > 0 && !opp.empty()) {
-            const std::int32_t bi = opp.best_index();
-            const price_t maker_px = opp.price_at(bi);
-            if (!unlimited && !crosses(taker, maker_px, c.price)) {
-                break;
-            }
-            Level& lv = opp.level(bi);
-            while (remaining > 0 && lv.head != kNoSlot) {
-                const slot_t hs = lv.head;
-                OrderNode& m = pool_->at(hs);
-                const qty_t fill = (m.qty < remaining) ? m.qty : remaining;
-                sink.fill(c, m, maker_px, fill,
-                          make_trade_id(book_->symbol(), book_->epoch(),
-                                        book_->next_trade_seq()));
-                remaining -= fill;
-                if (fill == m.qty) {  // maker 全部成交，移出簿
-                    opp.unlink(bi, hs, *pool_);
-                    index_->erase(m.order_id);
-                    pool_->free(hs);
-                } else {  // maker 部分成交，留在档首
-                    opp.reduce_head(bi, hs, fill, *pool_);
+        {
+            ProbeScope<Probe> ps(Stage::Match);
+            while (remaining > 0 && !opp.empty()) {
+                const std::int32_t bi = opp.best_index();
+                const price_t maker_px = opp.price_at(bi);
+                if (!unlimited && !crosses(taker, maker_px, c.price)) {
+                    break;
+                }
+                Level& lv = opp.level(bi);
+                while (remaining > 0 && lv.head != kNoSlot) {
+                    const slot_t hs = lv.head;
+                    OrderNode& m = pool_->at(hs);
+                    const qty_t fill = (m.qty < remaining) ? m.qty : remaining;
+                    sink.fill(c, m, maker_px, fill,
+                              make_trade_id(book_->symbol(), book_->epoch(),
+                                            book_->next_trade_seq()));
+                    remaining -= fill;
+                    if (fill == m.qty) {  // maker 全部成交，移出簿
+                        opp.unlink(bi, hs, *pool_);
+                        index_->erase(m.order_id);
+                        pool_->free(hs);
+                    } else {  // maker 部分成交，留在档首
+                        opp.reduce_head(bi, hs, fill, *pool_);
+                    }
                 }
             }
-        }
 
-        if (remaining == 0) {
-            sink.accept(c, 0, OrderState::Filled);
-            return;
-        }
-
-        if (unlimited) {
-            // 市价单余量撤销：零成交则拒单，有成交则回报余量撤销。
-            if (remaining == c.qty) {
-                sink.reject(c, kReasonNoLiquidity);
-            } else {
-                sink.canceled(c, 0, remaining, kReasonMarketRemainder);
+            if (remaining == 0) {
+                sink.accept(c, 0, OrderState::Filled);
+                return;
             }
-            return;
+
+            if (unlimited) {
+                // 市价单余量撤销：零成交则拒单，有成交则回报余量撤销。
+                if (remaining == c.qty) {
+                    sink.reject(c, kReasonNoLiquidity);
+                } else {
+                    sink.canceled(c, 0, remaining, kReasonMarketRemainder);
+                }
+                return;
+            }
         }
 
-        // Limit / MarketProtected：余量以 c.price 挂簿。li 由 validate 算出（已确认 >= 0）。
-        const slot_t s = pool_->alloc();
-        if (s == kNoSlot) {
-            sink.reject(c, kReasonBookFull);
-            return;
-        }
-        OrderNode& o = pool_->at(s);
-        o.order_id = c.order_id;
-        o.user_id  = c.user_id;
-        o.price    = c.price;
-        o.qty      = remaining;
-        o.symbol   = c.symbol;
-        o.type     = c.type;
-        book_->ladder(taker).append(li, s, remaining, *pool_);
-        if (!index_->insert(c.order_id, s)) {  // 索引容量 ≥ 2 × 池容量，正常不会失败
-            book_->ladder(taker).unlink(li, s, *pool_);
-            pool_->free(s);
-            sink.reject(c, kReasonBookFull);
-            return;
-        }
+        {
+            ProbeScope<Probe> ps(Stage::Rest);
+            // Limit / MarketProtected：余量以 c.price 挂簿。li 由 validate 算出（已确认 >= 0）。
+            const slot_t s = pool_->alloc();
+            if (s == kNoSlot) {
+                sink.reject(c, kReasonBookFull);
+                return;
+            }
+            OrderNode& o = pool_->at(s);
+            o.order_id = c.order_id;
+            o.user_id  = c.user_id;
+            o.price    = c.price;
+            o.qty      = remaining;
+            o.symbol   = c.symbol;
+            o.type     = c.type;
+            book_->ladder(taker).append(li, s, remaining, *pool_);
+            if (!index_->insert(c.order_id, s)) {  // 索引容量 ≥ 2 × 池容量，正常不会失败
+                book_->ladder(taker).unlink(li, s, *pool_);
+                pool_->free(s);
+                sink.reject(c, kReasonBookFull);
+                return;
+            }
 
-        const OrderState st =
-            (remaining == c.qty) ? OrderState::New : OrderState::PartiallyFilled;
-        sink.accept(c, remaining, st);
+            const OrderState st =
+                (remaining == c.qty) ? OrderState::New : OrderState::PartiallyFilled;
+            sink.accept(c, remaining, st);
+        }
     }
 
     template <ReportSink Sink>
     void handle_cancel(const OrderRequest& c, Sink& sink) noexcept {
+        ProbeScope<Probe> ps(Stage::Cancel);
         const slot_t s = index_->find(c.order_id);
         if (s == kNoSlot) {
             sink.cancel_rejected(c, kReasonUnknownOrder);

@@ -290,6 +290,60 @@ Stat full_process(ShardT& shard, const std::vector<OrderRequest>& cmds, bool ser
     return stats_of(lat, overhead);
 }
 
+// ---- 阶段探针：把 process() 内部按阶段累计计时 ----
+//
+// 用普通 rdtsc 对（不用序列化）计时：一条新单有 4 个阶段，序列化每对 ~11ns、
+// 4 对就是 44ns，会把 ~170ns 的命令搅得面目全非。普通 rdtsc 对实测 ~6.7ns，
+// 报告时按"阶段调用次数 × 空测开销"扣除。
+//
+// 各阶段互不嵌套（Dispatch 结束才进 Validate，Match / Rest 顺序执行），
+// 所以用一对静态变量记录当前阶段即可。
+class StageProbe {
+public:
+    static constexpr bool kEnabled = true;
+
+    static void enter(Stage s) noexcept {
+        cur_   = static_cast<std::size_t>(s);
+        start_ = TscClock::now();
+    }
+    static void leave() noexcept {
+        const std::uint64_t d = TscClock::now() - start_;
+        ticks_[cur_] += d;
+        calls_[cur_] += 1;
+    }
+
+    static void reset() noexcept {
+        for (std::size_t i = 0; i < kStageCount; ++i) {
+            ticks_[i] = 0;
+            calls_[i] = 0;
+        }
+    }
+    static std::uint64_t ticks(std::size_t i) noexcept {
+        return ticks_[i];
+    }
+    static std::uint64_t calls(std::size_t i) noexcept {
+        return calls_[i];
+    }
+
+private:
+    inline static std::uint64_t ticks_[kStageCount] = {};
+    inline static std::uint64_t calls_[kStageCount] = {};
+    inline static std::size_t   cur_                = 0;
+    inline static std::uint64_t start_              = 0;
+};
+
+const char* stage_name(std::size_t i) noexcept {
+    switch (static_cast<Stage>(i)) {
+        case Stage::Dispatch: return "Dispatch (symbol -> matcher)";
+        case Stage::Validate: return "Validate (dup check + price->level)";
+        case Stage::Match:    return "Match (sweep levels, fills)";
+        case Stage::Rest:     return "Rest (alloc + append + index insert)";
+        case Stage::Cancel:   return "Cancel (find + unlink + erase)";
+        case Stage::Count:    break;
+    }
+    return "?";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -549,9 +603,71 @@ int main(int argc, char** argv) {
         print_row("full process()", s, "reference");
     }
 
+    // ---- 第四部分：process() 内部按阶段拆解（生产工作集）----
+    //
+    // 前面几节测的是"单个原语"；这一节把整条 process() 按阶段切开，
+    // 看每个阶段在 170–200ns 的 p50 里各占多少。探针用普通 rdtsc 对（非序列化），
+    // 按"调用次数 × 空测开销"扣除固定成本。
+    std::printf("\n=== D. process() breakdown by stage (production working set) ===\n");
+    {
+        using ProbedShard = Shard<kOrdersPerShard, kIndexPerShard, StageProbe>;
+        StageProbe::reset();
+        auto ps = make_warmed_shard<ProbedShard>(cfg, warm);
+        std::vector<ExecutionReport> buf(kEventBufLocal);
+        BufferSink sink(buf.data(), buf.size());
+        std::uint64_t total_ticks = 0;
+        const std::uint64_t plain_overhead = measure_timer_overhead(false);
+        for (const OrderRequest& c : cmds) {
+            const std::uint64_t a = TscClock::now();
+            ps->process(c, sink);
+            const std::uint64_t b = TscClock::now();
+            sink.clear();
+            total_ticks += (b - a);
+        }
+        const double ns = TscClock::ns_per_tick();
+        const double ov_ns = static_cast<double>(plain_overhead) * ns;
+        std::uint64_t sum_ticks = 0;
+        for (std::size_t i = 0; i < kStageCount; ++i) {
+            sum_ticks += StageProbe::ticks(i);
+        }
+        std::printf("  %-40s %10s %10s %12s %8s\n",
+                    "stage", "ns/cmd", "share", "calls/cmd", "calls");
+        for (std::size_t i = 0; i < kStageCount; ++i) {
+            const std::uint64_t calls = StageProbe::calls(i);
+            if (calls == 0) {
+                continue;
+            }
+            const double raw_ns = static_cast<double>(StageProbe::ticks(i)) * ns;
+            // 扣除该阶段的探针固定成本（每次 enter/leave 一对 rdtsc）。
+            const double net_ns = raw_ns - static_cast<double>(calls) * ov_ns;
+            const double per_cmd = net_ns / static_cast<double>(cmds.size());
+            const double share = sum_ticks != 0
+                                     ? static_cast<double>(StageProbe::ticks(i)) /
+                                           static_cast<double>(sum_ticks)
+                                     : 0.0;
+            std::printf("  %-40s %10.1f %9.1f%% %12.3f %8llu\n",
+                        stage_name(i), per_cmd, share * 100.0,
+                        static_cast<double>(calls) / static_cast<double>(cmds.size()),
+                        static_cast<unsigned long long>(calls));
+        }
+        const double total_ns = static_cast<double>(total_ticks) * ns / static_cast<double>(cmds.size());
+        std::uint64_t total_calls = 0;
+        for (std::size_t i = 0; i < kStageCount; ++i) {
+            total_calls += StageProbe::calls(i);
+        }
+        const double sum_net = (static_cast<double>(sum_ticks) * ns -
+                                static_cast<double>(total_calls) * ov_ns) /
+                               static_cast<double>(cmds.size());
+        std::printf("  %-40s %10.1f\n", "sum of stages (net of probe cost)", sum_net);
+        std::printf("  %-40s %10.1f\n", "whole process() (includes probe overhead)", total_ns);
+        std::printf("  (probe cost: %.1f ns per enter/leave pair; %.2f stages/cmd on average)\n",
+                    ov_ns, static_cast<double>(total_calls) / static_cast<double>(cmds.size()));
+    }
+
     std::printf("\nHow to read this:\n");
     std::printf("  - Part A delta = cost of a cache miss on that structure (A3/A5 ceiling).\n");
     std::printf("  - Part B delta = cost of having many books (A1/A2 ceiling).\n");
     std::printf("  - Part C vs full process() = what fraction of a command each primitive is.\n");
+    std::printf("  - Part D = where the time inside process() goes (stage breakdown).\n");
     return 0;
 }
