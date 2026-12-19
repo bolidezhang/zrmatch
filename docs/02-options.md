@@ -92,10 +92,11 @@
 **区间之间必须互不重叠**，否则同一个产品号会出现在两个分片上，撮合结果取决于路由到哪一边。
 这一条由配置校验保证，不靠运行期检查。
 
-#### 已实现（单分片）
+#### 已实现（单分片与集群校验）
 
 `Shard::sym_map_` 只覆盖本分片 `[min_id, max_id]` 这一段，下标 = `symbol - min_id`，
-长度 = `max_id - min_id + 1`（[include/zrm/shard.hpp](../include/zrm/shard.hpp)）：
+长度 = `max_id - min_id + 1`（`symbol_map_span()`，在 `size_t` 上计算；
+[include/zrm/shard.hpp](../include/zrm/shard.hpp)）：
 
 | 产品号 | `sym_map_` 长度 | 说明 |
 |---|---|---|
@@ -107,18 +108,19 @@
 都会被判为 `kReasonUnknownSymbol`。跨度在 `size_t` 上计算：`min_id = 0` 且
 `max_id = 2^32-1` 时跨度是 2^32，在 `uint32_t` 上算会回绕成 0。
 
+**集群级校验（`validate_cluster`，已实现）**：`shard_id` 唯一、各分片内部合法（`validate_config`）、
+**产品号全局唯一**、各分片的 `[min_id, max_id]` 区间按 `lo` 排序后**互不重叠**。
+
 > **当前收益为 0**：现有配置（`config/shard0.json` 的 0–7，`zrm_bench` / `zrm_replay` 的 0..N-1）
 > 产品号都从 0 起，`min_id = 0`，新旧表长相同。这是为了多分片落地后不必再改内核而提前做的，
-> 也是三个新增测试覆盖的边界（区间外/空洞/空分片/32 位满跨度）。
+> 也是测试覆盖的边界（区间外/空洞/空分片/32 位满跨度）。
 
 #### 待实现
 
-- 定序 / 路由层的 `区间 → 分片` 表；
-- 配置校验：`symbols` 的 id 必须落在本分片声明的 `[min_id, max_id]` 内，且各分片区间互不重叠
-  （当前 `validate_config` 只校验 id 唯一、不超过 `kMaxSymbolId`，**不校验区间**，
-  所以配置写错要到运行期才表现为 `kReasonUnknownSymbol`）；
+- 定序 / 路由层的 `区间 → 分片` 表（当前 sequencer 直接对 `--shard` 指定分片发命令）；
 - 区间跨度的上限保护：一个分片声明 `0..2^32-1` 会按 2^32 项（4B × 2^32 = 16GiB）分配，
-  需要在配置校验阶段拒绝，或按实际产品数而非跨度开表。
+  需要在配置校验阶段拒绝，或按实际产品数而非跨度开表
+  （`symbol_map_span_at_full_32_bit_range` 测试已改为只测 `symbol_map_span()` 本身，不再真的分配）。
 
 ## 3. 方案三：多进程分片 + 共享内存环
 
@@ -173,6 +175,11 @@ zrmatch --config cluster.json master          ← master：只做进程管理，
 - `instance` 省略默认 `"default"`；`cpu` 省略默认 -1（不绑核）。
 - 跨分片校验（`validate_cluster`）：`shard_id` 唯一；每个分片内部合法（`validate_config`）；
   **产品号全局唯一**；各分片的 `[min_id, max_id]` 区间**互不重叠**（按 `lo` 排序后检查相邻）。
+- **容量可配置**（`ShardConfig.order_pool_capacity` / `index_capacity`）：0 = 默认 2^18 / 2^19；
+  非 0 必须是 2 的幂、不超过上限（池 2^24 / 索引 2^25）、`index_capacity >= 2 * order_pool_capacity`；
+  `config_hash` 混入有效容量。配置未给容量走编译期 `DefaultShard`（内联数组），显式给了走
+  运行时 `RuntimeShard`（堆上分配），`with_shard(cfg, fn)` 选择；`Matcher` 通过 `OrderPool::View` /
+  `OrderIndex::View` 缓存裸指针，热路径不经池/索引对象二次加载。
 - 单分片角色（`matcher` / `sequencer` / `distributor`）读集群配置时必须带 `--shard <id>`；
   `clean` 不带 `--shard` 时清理所有分片的段。
 
@@ -189,7 +196,7 @@ zrmatch --config cluster.json master          ← master：只做进程管理，
 （绑核、崩溃重启退避、优雅停机、重载），脚本在 Windows 上不可移植。
 
 **未实现**：配置热重载（`SIGHUP` / `zrmatch ctl reload`）——当前重载是"停 → 起"的短暂空窗；
-零停顿需双缓冲 generation。跨分片路由表（gateway 侧按区间分发）也未实现。
+零停顿需双缓冲 generation。跨分片路由表（sequencer 侧按区间分发）也未实现。
 
 ## 4. 方案四：按产品 Actor + 动态调度
 

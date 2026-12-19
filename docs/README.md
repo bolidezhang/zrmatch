@@ -34,12 +34,20 @@
 - [x] 方案设计（四个方案）
 - [x] 依赖库评估（静态审查）
 - [x] 依赖库 C++20 编译实测（MSVC 19.51 `/std:c++20`，零告警）
-- [x] 最简内核实现：单进程单线程单分片，`match_in` / `match_out` 为跨进程共享内存环
-- [x] 单元 / 语义 / 差分 / 配置 / 共享段 / 三进程端到端测试（61 个用例，2179 项检查，全通过）
-- [x] 微基准与端到端基准（见 [06 §2](06-validation-and-risks.md)）
-- [x] 1000 产品吞吐达标：7.02–7.53 M 笔/秒（目标 5M）
+- [x] 撮合内核实现：单线程内核 + 跨进程共享内存环（`match_in` / `match_out`）+ 三进程角色
+      （sequencer / matcher / distributor）
+- [x] 多分片 master/worker（一份集群配置 + 内置 supervisor，`zrmatch master`）
+- [x] 池/索引容量可配置（`order_pool_capacity` / `index_capacity`；编译期 `DefaultShard` 与
+      运行时 `RuntimeShard` 特化，热路径 `Pool::View` / `Index::View` 缓存指针）
+- [x] 单元 / 语义 / 差分 / 配置 / 共享段 / 三进程端到端测试（**83 个用例，34387431 项检查，全通过**；
+      Windows 与 Linux VM 两侧）
+- [x] 微基准与端到端基准（见 [06 §2](06-validation-and-risks.md)）；归因微基准 `zrm_micro`
+      （A 小/大工作集、A0 峰值活单、A1 索引容量扫描、B 1 vs N 产品、C 事件写/簿定位、D 阶段拆解）
+- [x] 1000 产品吞吐达标：7.02–7.53 M 笔/秒（目标 5M）；容量缩容后多分片聚合 44.09 M cmd/s
+- [x] 布隆前置过滤实测负收益，已撤回（[03 §2.3](03-matching-kernel.md) / [06 §2.2.1](06-validation-and-risks.md)）
+- [x] 定点倒数无除法（`mulhi64` + `tick==1` 快路径）已实现
+- [x] Linux 侧编译与测试验证（VirtualBox Ubuntu 22.04，g++ 11.4.0）
 - [ ] 隔离核后重测 p99.9：绑核已实现（`--cpu`/`--cpus`/`--realtime`）并实测（见 [06 §2.1.1](06-validation-and-risks.md)），但未隔离核
-- [ ] 端到端延时（非饱和场景）、多分片与线性扩展
+- [ ] 多分片线性扩展正式验证（已测 2 分片聚合吞吐，未做 1/2/4 分片比值）；配置热重载、跨分片路由表
 - [ ] 命令日志 / 快照 / 热备（[05](05-reliability.md)）
 - [ ] 需要更大余量时：紧凑顶层表 + 批次预取 + 大页（[03 §7](03-matching-kernel.md)）
-- [ ] Linux 侧编译与验证（需要 Linux 编译环境）

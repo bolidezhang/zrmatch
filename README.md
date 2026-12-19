@@ -10,16 +10,20 @@
 
 ## 当前状态
 
-已实现**最简内核**：单进程单线程单分片的撮合服务，`match_in` / `match_out` 是两个跨进程的共享内存 SPSC 环。
+已实现**撮合服务**：单线程撮合内核 + 跨进程共享内存 SPSC 环（`match_in` / `match_out`）
++ 三进程角色（sequencer / matcher / distributor）+ 多分片 master/worker（一份集群配置 +
+内置 supervisor）+ 池/索引容量可配置。
 
 ```text
 zrmatch/
-├── include/zrm/      内核（头文件）：类型、消息、订单池、索引、价格梯、簿、撮合、分片、环、共享段
-├── src/              冷路径（.cpp）：JSON、配置、共享内存、进程管理、三个角色
-├── apps/zrmatch/     服务入口
-├── tests/            单元、语义、差分、配置、共享段与三进程端到端测试
-├── benchmarks/       内核微基准 / 跨进程基准 / 回放基准（共用 bench_spin.hpp）
-├── config/           示例配置
+├── include/zrm/      内核（头文件）：类型、消息、订单池、索引、价格梯、簿、撮合、分片、环、
+│                     共享段、阶段探针（probe.hpp）
+├── src/              冷路径（.cpp）：JSON、配置、共享内存、进程管理、绑核、各角色
+├── apps/zrmatch/     服务入口（角色与参数分发）
+├── tests/            单元、语义、差分、配置、共享段与三进程端到端测试（83 用例）
+├── benchmarks/       内核+环基准 / 跨进程 zrm_xbench / 回放 zrm_replay / 归因微基准 zrm_micro
+├── config/           示例配置：shard0.json（单分片）、cluster.json（集群 2 分片，带容量与绑核）
+├── tools/            isolate_core.ps1（Windows 上为撮合核迁移设备中断 / 时钟 tick）
 └── docs/             设计文档（8 篇）
 ```
 
@@ -41,17 +45,25 @@ sequencer ──match_in──▶ matcher ──match_out──▶ distributor
 
 内核（`include/zrm/`，全为头文件模板）是无指针的纯状态机：
 
-- `Shard<Orders, IndexCap>`：一个分片的全部撮合状态，含
-  - `OrderPool`：定长订单池（默认 2^18 槽 × 64B 节点，`OrderNode` 一条缓存行），LIFO 空闲栈，
-    启动时逐页预触；
-  - `OrderIndex`：订单号 → 槽位的开放寻址哈希（默认 2^19 槽 × 16B，线性探测 + 回移删除，
-    负载因子 ≤ 0.5）；
+- `Shard<Orders, IndexCap, Probe>`：一个分片的全部撮合状态，含
+  - `OrderPool`：定长订单池（`OrderNode` 一条缓存行），LIFO 空闲栈，启动时逐页预触；
+  - `OrderIndex`：订单号 → 槽位的开放寻址哈希（线性探测 + 回移删除，负载因子 ≤ 0.5）；
   - 各产品 `SymbolBook`。
+- **容量可配置**：`Orders` / `IndexCap` 非 0 为编译期容量（内联 `std::array`，默认配置走
+  `DefaultShard = Shard<2^18, 2^19>`）；为 0 为运行时容量（堆上 `unique_ptr`，从配置的
+  `order_pool_capacity` / `index_capacity` 取，走 `RuntimeShard = Shard<>`）；
+  `with_shard(cfg, fn)` 按配置选类型。`Matcher::init` 缓存 `OrderPool::View` / `OrderIndex::View`
+  （裸指针 + 计数指针 + mask/bits），热路径不再经池/索引对象二次加载。
 - `SymbolBook`：买卖各一个 `DenseLadder`（tick 网格价格梯：占用位图 + 缓存最优档；`Level` 16B，
-  每档一条侵入式 FIFO 链；节点 `prev`/`next` 是 32 位槽位下标而非指针，整簿可按偏移重定位）。
+  每档一条侵入式 FIFO 链；节点 `prev`/`next` 是 32 位槽位下标而非指针，整簿可按偏移重定位；
+  价格 → 档下标用定点倒数乘法 `mulhi64`，无除法）。
 - `Matcher`：单产品撮合逻辑，价格优先、时间优先；支持限价单、市价单、保护价市价单与撤单。
 - `ReportSink` concept：内核只依赖五个 noexcept 事件方法；生产用 `RingSink`
   （`alloc_bulk` 预留 → 就地写 → `commit` 一次发布），测试/基准用 `BufferSink`。
+- **多分片**：一份集群配置（`config/cluster.json`，`shards[]`）描述多个分片，每个分片是一个
+  独立 matcher 进程（段名 `zrm_<instance>_shard<id>`）；`zrmatch --config cluster.json master`
+  拉起并看护所有分片（崩溃退避重启、优雅停机）。跨分片校验：`shard_id` 唯一、产品号全局唯一、
+  各分片 `[min_id, max_id]` 区间互不重叠。
 
 关键约束：热路径零分配、零锁、零系统调用、零异常、不读时钟；价格数量为 64 位定点整数；
 时间优先用到达序号（`seq`）而非墙钟；`trade_id` = `symbol(32b) | epoch(32b) | per_symbol_seq(64b)`，
@@ -95,23 +107,37 @@ VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ct
 # 清理残留的共享段（POSIX 上需要；Windows 上句柄全关后自动消失）
 ./build/Release/zrmatch --config config/shard0.json clean
 
+# 多分片：一份集群配置 + 内置 supervisor（nginx 式 main/worker）
+./build/Release/zrmatch --config config/cluster.json master          # 拉起所有分片的 matcher
+./build/Release/zrmatch --config config/cluster.json clean           # 清所有分片的段
+./build/Release/zrmatch --config config/cluster.json --shard 0 sequencer --count 1000000
+./build/Release/zrmatch --config config/cluster.json master --run-ms 5000   # 跑 5 秒后自动停机
+
 # 内核微基准（纯撮合，不含环）
 ./build/Release/zrm_bench 1000000 --products 1000 --ticks 2048 --reps 5
 
-# 环基准：命令经 match_in SPSC 环跨线程传递，producer/consumer 各绑一个核
+# 环基准（--ring）：经 match_in + match_out 两个环；吞吐 3 线程、RTT 2 线程
 ./build/Release/zrm_bench 1000000 --products 1000 --ticks 2048 --reps 5 \
-    --ring --cpu 12 --cpu2 14
+    --ring --cpu 10 --cpu2 12 --cpu3 14
 
 # 跨进程基准：先起 matcher，再用 xbench 附着上去（本进程当 sequencer + distributor）
 ./build/Release/zrmatch --config config/shard0.json matcher --cpu 12 &
 ./build/Release/zrm_xbench --config config/shard0.json --count 2000000 \
-    --mode throughput --cpu 10 --cpu2 14
+    --mode throughput --cpu 10 --cpu2 14 --reps 5 --warmup-reps 1
 ./build/Release/zrm_xbench --config config/shard0.json --count 200000 \
-    --mode latency --id-base 5000000 --cpu 10
+    --mode latency --id-base 5000000 --cpu 10 --reps 5 --warmup-reps 1 --stop
+
+# 集群配置：--shard <id> 附着单分片；--all-shards 并发压测全部分片（仅吞吐）
+./build/Release/zrm_xbench --config config/cluster.json --shard 1 --mode latency --count 200000
+./build/Release/zrm_xbench --config config/cluster.json --all-shards \
+    --count 1000000 --reps 3 --warmup-reps 1 --stop
 
 # 回放基准：把预生成的中性命令流回放给内核
 ./build/Release/zrm_replay --gen mixed.csv --products 8 --count 1000000 --seed 1
 ./build/Release/zrm_replay --replay mixed.csv --reps 5 --cpu 12
+
+# 归因微基准：工作集对比 / 峰值活单 / 索引容量扫描 / process() 阶段拆解
+./build/Release/zrm_micro --samples 300000 --products 1000 --ticks 2048 --reps 3 --cpu 12
 ```
 
 `--spin yield|pause|nothing`（默认 `pause`）控制所有忙等点的空转策略；`zrm_bench` 与 `zrm_xbench`
@@ -136,7 +162,8 @@ VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ct
 
 不传 `--cpu` 时由 OS 调度，这是默认行为。
 
-配置文件只描述本分片的产品列表：
+单分片配置只描述本分片的产品列表；集群配置用 `shards[]` 描述多个分片（每项可带 `cpu` 绑核与
+`order_pool_capacity` / `index_capacity` 容量；省略用默认 2^18 / 2^19）：
 
 ```json
 {
@@ -147,6 +174,20 @@ VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ct
 }
 ```
 
+```json
+{
+  "instance": "cluster",
+  "shards": [
+    { "shard_id": 1, "cpu": 12, "order_pool_capacity": 32768, "index_capacity": 65536,
+      "symbols": [ { "id": 11, "base_price": 10000, "tick_size": 1, "num_ticks": 2048 } ] },
+    { "shard_id": 2, "cpu": 14, "symbols": [ { "id": 21, "base_price": 20000, "tick_size": 5, "num_ticks": 512 } ] }
+  ]
+}
+```
+
+容量字段约束：非 0 时必须是 2 的幂、不超过上限（池 2^24 / 索引 2^25）、
+`index_capacity >= 2 * order_pool_capacity`；`config_hash` 混入有效容量。
+
 ## 实测（Intel Core Ultra 5 125H，MSVC 19.51 `/O2 /GL /DNDEBUG`）
 
 2026-12-13 测得。每个配置 5 轮取中位数；命令流预生成，`rdtsc` 逐条计时。
@@ -154,10 +195,13 @@ VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ct
 
 | 指标 | 结果 | 目标 |
 |---|---|---|
-| 测试 | 62 个用例、2189 项检查全部通过 | — |
+| 测试 | 83 个用例、34387431 项检查全部通过 | — |
 | 三进程端到端（8 产品，100 万条） | 187 万事件，零丢弃 | — |
 
-**内核微基准**（100 万条命令，每产品 2048 档；池/索引为生产尺寸 2^18/2^19）：
+> **轮间噪声大**：未隔离核且机器常有其他负载（VirtualBox 等），同配置不同次运行吞吐可差近一倍、
+> p50 可跳几十纳秒；**取量级，不要取单点**，跨轮对比以同一时间窗口的交替运行为准。
+
+**内核微基准**（100 万条命令，每产品 2048 档；池/索引为生产尺寸 2^18/2^19；5 轮中位数，绑 P 核 12）：
 
 | 产品数 | 吞吐 | p50 | p90 | p99 | p99.9 |
 |---|---|---|---|---|---|
@@ -172,6 +216,8 @@ VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ct
 > **重要修正**：早期版本的内核基准用了 2^20/2^21 的超大池/索引（工作集是生产配置的 4 倍），
 > 量到的是缓存局部性而非撮合能力——当时记录的 9.0–9.45 M/s、p50 176–186 ns 偏低。
 > 改为生产尺寸后 1–100 产品吞吐翻倍、p50 降到 41–72 ns。**跨配置比较内核时，池尺寸必须一致。**
+> 近期复测同量级：1/8/100/1000 产品 p50 ≈ 42–48 / 44–52 / 55–72 / 180–207 ns、吞吐 ≈ 24–28 /
+> 20–23 / 15–19 / 8–9 M/s。
 
 1000 产品的簿与索引工作集约 160MB，远超 L2/L3，每条命令要付 3 次 DRAM 缺失
 （簿头 → 档位 → 订单节点），因此 1000 产品仍是 ~9 M/s 的内存墙，与产品数少时差距大。
@@ -181,6 +227,14 @@ VS Code 用户可直接用 `.vscode/` 里的配置：`Ctrl+Shift+B` 构建，`Ct
 > 并用 `perf stat` 确认无缺页、无上下文切换。
 > 改进方向见 [docs/03 §7](docs/03-matching-kernel.md)（紧凑顶层表、批次预取、大页），
 > 这些是已设计但未实现的，可在需要更大余量时做。
+>
+> **已做并测过但未收益的实验**（保留在非 main 分支）：布隆前置过滤（负收益，已撤回）、
+> 索引预取（无改进）、大页 + 热状态单行（无改进）、稀疏档位（无性能收益）。见 docs/03 §2.3、docs/06 §2.2.1。
+>
+> **容量可配置**：配置显式给 `order_pool_capacity` / `index_capacity` 时走运行时容量
+> （`RuntimeShard`，堆上分配）；默认走编译期容量（`DefaultShard`，内联数组，零额外间接）。
+> 同窗口交替 A/B：默认路径与改动前基线无退化；缩容（如 32768/65536）在多分片跨进程里
+> 聚合吞吐 15.19 M → 44.09 M cmd/s、单条 p50 ~510 → ~300 ns。
 
 **绑核实测（1000 产品，旧大池口径，各 2 轮，3 次取中位数）**：
 
@@ -200,7 +254,8 @@ P 核与 E 核的吞吐差异是真实的：同一二进制、同一命令流，
 6.5–6.7 M，E 核（4）4.23 M。选错核会让吞吐掉三分之一。`--cpus` 会按
 `EfficiencyClass` 标出 P/E（Windows 语义：数值越大性能越高，P 核是最大的那一档）。
 
-**环基准（`--ring`，1000 产品，绑 P 核 12 / 14，5 轮）**：
+**环基准（`--ring`，1000 产品，绑 P 核 12 / 14，5 轮；旧口径：只经 `match_in`、consumer 用
+`BufferSink` 不写 `match_out`）**：
 
 | 指标 | 纯内核 | 经 match_in 环 | 增量 |
 |---|---|---|---|
@@ -215,6 +270,11 @@ P 核与 E 核的吞吐差异是真实的：同一二进制、同一命令流，
 
 > **默认空转策略已从 `yield` 改为 `pause`**（与 `zrm_xbench` 一致）：同配置下环基准
 > p50 394.6 → 331.5 ns（−16%）、max 5.8 ms → 69.7 µs。上表是改之前的 `yield` 口径。
+>
+> **新口径（2026-12-19 起）**：`--ring` 同时经 `match_in` 与 `match_out`（吞吐 3 线程，
+> RTT 2 线程，producer 兼作 distributor 等终态回报被消费），与 `zrm_xbench --mode latency`
+> 一致。多一个出口环使 RTT p50 约增 250–300 ns；新口径下 1000 产品吞吐 ≈ 6–7 M cmd/s、
+> RTT p50 ≈ 520–550 ns（`stalls=0 dropped=0`，绑核 10/12/14）。新旧口径不可直接比较。
 
 **跨进程基准（`zrm_xbench`，Windows 裸机，sequencer 核10 / matcher 核12 / distributor 核14，
 均带 `--realtime`，空转策略默认 `pause`，8 产品）**：
@@ -243,6 +303,17 @@ P 核与 E 核的吞吐差异是真实的：同一二进制、同一命令流，
 > 百微秒级尖峰依旧——Windows 线程优先级管不了内核中断与 DPC。要压尾延迟只能隔离核
 > （或至少把 matcher 所在物理核的超线程兄弟从其他进程手里清出来）。
 > 详见 [docs/06 §2.1.3](docs/06-validation-and-risks.md)。
+
+**多分片（`zrm_xbench --all-shards`，`config/cluster.json` 2 分片，`zrmatch master` 拉起，
+分片 matcher 绑核 12 / 14，线程不绑核）**：
+
+| 配置 | 聚合吞吐 | 单条 p50 |
+|---|---|---|
+| 默认容量（2^18 / 2^19，每分片 24 MiB） | 15.19 M cmd/s [11.56, 17.82] | shard1 510.8 ns / shard2 508.8 ns |
+| 缩容后（32768/65536 与 16384/32768） | **44.09 M cmd/s [38.33, 47.75]** | shard1 297.8 ns / shard2 307.8 ns |
+
+缩容把每分片工作集从 24 MiB 降到 1.5–3 MiB，探测不再吃 DRAM 缺失，聚合吞吐约 2.9 倍。
+两轮均 `stalls=0 dropped=0`；停机正常（`shard 1/2 exited (code=0)`、`all shards stopped`）。
 
 ### Linux 虚拟机（`ubuntu2204`，2026-12-12）
 
@@ -273,6 +344,10 @@ VirtualBox 虚拟机：Ubuntu 22.04.5，4 vCPU（每核 1 线程），g++ 11.4.0
 同步到 `e63f9b2` 后重编译：**6 个目标 0 error**、15 条 warning（12 条是 `segment.hpp` 里 MSVC 专用
 `#pragma warning` 被 GCC 忽略，3 条是 lto-wrapper 串行 LTRANS 提示），**62 用例 / 2189 检查全过**。
 matcher 绑核 3，xbench 主线程绑核 1、distributor 绑核 2。
+
+> 2026-12-19 又在 `2578cc7`（main，含多分片与容量可配置）上复验：**7 个目标 0 error**、
+> **83 用例 / 34387431 检查全过**。`~/work/zrmatch` 在 `opt-prefetch` 分支，main 检出在
+> `~/work/zrmatch-main` worktree。
 
 | 基准 | p50 | p99 | p99.9 | max | 吞吐 |
 |---|---|---|---|---|---|
@@ -314,5 +389,9 @@ matcher 绑核 3，xbench 主线程绑核 1、distributor 绑核 2。
 - **VM 或超卖环境达不到 1µs**：zrqueue 实测 4 核 Ubuntu VM 上 p99.9 为 2.2–2.4µs。必须裸金属加隔离核。
 - **扫簿委托单条超 1µs**：需要保护价、最大扫档数或单笔数量上限来界定。
 - **zrlog 会静默丢日志且无计数**，Windows 崩溃兜底缺失：账务走事件环与命令日志。
+- **p99.9 不可承诺**：未隔离核下轮间波动可达 50%（亚µs–数十µs 跳）；需绑核 + 隔离核（Linux `isolcpus`）。
+- **`zrm_xbench --mode throughput` 在 Ubuntu VM 上曾挂住**（SIGTERM 无响应需 SIGKILL），根因未定位。
+- **尚未实现**：多分片配置热重载（`SIGHUP`）、跨分片路由表、命令日志/快照/热备（docs/05）、
+  紧凑顶层表/批次预取/大页（docs/03 §7）。
 
 完整清单见 [docs/06-validation-and-risks.md](docs/06-validation-and-risks.md)。
